@@ -9,6 +9,7 @@
 #include "fast/backends/gfx_dxgi.h"
 #include "fast/backends/gfx_opengl.h"
 #include "fast/backends/gfx_metal.h"
+#include "fast/backends/gfx_vulkan.h"
 #include "fast/backends/gfx_direct3d_common.h"
 #include "fast/backends/gfx_direct3d11.h"
 #include "fast/backends/gfx_window_manager_api.h"
@@ -37,6 +38,15 @@ Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Gui> gui, std::shared_ptr<FastM
     }
 #endif
     AddAvailableWindowBackend(WindowBackend::FAST3D_SDL_OPENGL);
+#ifdef ENABLE_VULKAN
+    // Registered after OpenGL so OpenGL ES stays the default; Vulkan is
+    // opt-in via Settings > Graphics > Renderer API (needs reload). No
+    // Vulkan probe runs here: probing loads the Vulkan driver, and a broken
+    // driver must never be able to crash a plain OpenGL ES startup. The
+    // probe runs in InitWindowManager only when Vulkan was actually saved
+    // as the selected backend.
+    AddAvailableWindowBackend(WindowBackend::FAST3D_SDL_VULKAN);
+#endif
 }
 
 Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Gui> gui)
@@ -60,7 +70,7 @@ Fast3dWindow::~Fast3dWindow() {
 void Fast3dWindow::Init() {
     bool gameMode = false;
 
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
     std::ifstream osReleaseFile("/etc/os-release");
     if (osReleaseFile.is_open()) {
         std::string line;
@@ -136,6 +146,27 @@ uint16_t Fast3dWindow::GetPixelDepth(float x, float y) {
 void Fast3dWindow::InitWindowManager() {
     SetWindowBackend(GetSavedWindowBackend());
 
+#ifdef ENABLE_VULKAN
+    if (GetWindowBackend() == WindowBackend::FAST3D_SDL_VULKAN) {
+        // Crash-loop guard: the attempt marker is written before any Vulkan
+        // driver code runs and cleared after a successful VulkanInit (see
+        // Fast3dGui). If it is still set here, the previous Vulkan start
+        // never finished (driver crash/hang), so fall back to OpenGL ES
+        // instead of crashing on every launch.
+        auto config = Ship::Context::GetRawInstance()->GetConfig();
+        bool previousAttemptFailed = config->GetBool("Window.Backend.VulkanAttempt", false);
+        if (previousAttemptFailed || !Vulkan_IsSupported()) {
+            SPDLOG_ERROR("Vulkan {} ; falling back to OpenGL ES for this and future starts",
+                         previousAttemptFailed ? "startup did not finish last time" : "probe failed");
+            config->SetBool("Window.Backend.VulkanAttempt", false);
+            SetWindowBackend(WindowBackend::FAST3D_SDL_OPENGL);
+        } else {
+            config->SetBool("Window.Backend.VulkanAttempt", true);
+            config->Save();
+        }
+    }
+#endif
+
     switch (GetWindowBackend()) {
 #ifdef ENABLE_DX11
         case WindowBackend::FAST3D_DXGI_DX11:
@@ -152,6 +183,12 @@ void Fast3dWindow::InitWindowManager() {
 #ifdef __APPLE__
         case WindowBackend::FAST3D_SDL_METAL:
             mRenderingApi = new GfxRenderingAPIMetal();
+            mWindowManagerApi = new GfxWindowBackendSDL2();
+            break;
+#endif
+#ifdef ENABLE_VULKAN
+        case WindowBackend::FAST3D_SDL_VULKAN:
+            mRenderingApi = new GfxRenderingAPIVK();
             mWindowManagerApi = new GfxWindowBackendSDL2();
             break;
 #endif
@@ -401,6 +438,8 @@ std::string Fast3dWindow::GetWindowBackendName() {
             return "OpenGL";
         case WindowBackend::FAST3D_SDL_METAL:
             return "Metal";
+        case WindowBackend::FAST3D_SDL_VULKAN:
+            return "Vulkan";
         default:
             return "";
     }

@@ -3,7 +3,9 @@
 #include "fast/Fast3dWindow.h"
 #include "ship/Context.h"
 #include "ship/config/ConsoleVariable.h"
+#include "ship/config/Config.h"
 #include "fast/backends/gfx_metal.h"
+#include "fast/backends/gfx_vulkan.h"
 #include "fast/interpreter.h"
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/resource/type/Texture.h"
@@ -29,6 +31,10 @@
 #include <imgui_impl_sdl2.h>
 #endif
 
+#ifdef ENABLE_VULKAN
+#include <imgui_impl_sdl2.h>
+#endif
+
 #if defined(ENABLE_DX11) || defined(ENABLE_DX12)
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
@@ -48,6 +54,9 @@ Fast3dGui::Fast3dGui(std::vector<std::shared_ptr<Ship::GuiWindow>> guiWindows) :
 void Fast3dGui::Init(GuiWindowInitData windowImpl) {
     mImpl = windowImpl;
     Gui::Init();
+#ifdef __ANDROID__
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+#endif
 }
 
 bool Fast3dGui::SupportsViewports() {
@@ -69,7 +78,16 @@ void Fast3dGui::HandleWindowEvents(Fast::WindowEvent event) {
     switch (mImpl.Backend) {
         case WindowBackend::FAST3D_SDL_OPENGL:
         case WindowBackend::FAST3D_SDL_METAL:
+        case WindowBackend::FAST3D_SDL_VULKAN:
             ImGui_ImplSDL2_ProcessEvent(static_cast<const SDL_Event*>(event.Sdl.Event));
+#ifdef __ANDROID__
+            {
+                const auto* sdlEvent = static_cast<const SDL_Event*>(event.Sdl.Event);
+                if (sdlEvent->type == SDL_WINDOWEVENT && sdlEvent->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                    RefreshImGuiGamepads();
+                }
+            }
+#endif
 #if defined(__ANDROID__) || defined(__IOS__)
             Ship::Mobile::ImGuiProcessEvent(ImGui::GetIO().WantTextInput);
 #endif
@@ -108,6 +126,15 @@ void Fast3dGui::ImGuiWMInit() {
             ImGui_ImplWin32_Init(mImpl.Dx11.Window);
             break;
 #endif
+#ifdef ENABLE_VULKAN
+        case WindowBackend::FAST3D_SDL_VULKAN:
+            SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+            if (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_ALLOW_BACKGROUND_INPUTS, 1)) {
+                SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+            }
+            ImGui_ImplSDL2_InitForVulkan(static_cast<SDL_Window*>(mImpl.Vulkan.Window));
+            break;
+#endif
         default:
             break;
     }
@@ -125,6 +152,11 @@ void Fast3dGui::ImGuiWMShutdown() {
 #endif
 #if __APPLE__
         case WindowBackend::FAST3D_SDL_METAL:
+            ImGui_ImplSDL2_Shutdown();
+            break;
+#endif
+#ifdef ENABLE_VULKAN
+        case WindowBackend::FAST3D_SDL_VULKAN:
             ImGui_ImplSDL2_Shutdown();
             break;
 #endif
@@ -162,6 +194,31 @@ void Fast3dGui::ImGuiBackendInit() {
         }
 #endif
 
+#ifdef ENABLE_VULKAN
+        case WindowBackend::FAST3D_SDL_VULKAN: {
+            GfxRenderingAPIVK* api = (GfxRenderingAPIVK*)mInterpreter.lock()->GetCurrentRenderingAPI();
+            if (api->VulkanInit(static_cast<SDL_Window*>(mImpl.Vulkan.Window))) {
+                // Startup finished: clear the crash-loop guard marker set in
+                // Fast3dWindow::InitWindowManager.
+                auto config = Ship::Context::GetRawInstance()->GetConfig();
+                config->SetBool("Window.Backend.VulkanAttempt", false);
+                config->Save();
+            } else {
+                // The window already exists as a Vulkan window, so an in-process
+                // switch to GLES is not possible here; make the next start fall
+                // back to OpenGL automatically instead of crash-looping.
+                SPDLOG_ERROR("VulkanInit failed; rendering will be dropped this session and Renderer API "
+                             "has been reset to OpenGL for the next start.");
+                auto config = Ship::Context::GetRawInstance()->GetConfig();
+                config->SetInt("Window.Backend.Id", WindowBackend::FAST3D_SDL_OPENGL);
+                config->SetString("Window.Backend.Name", "OpenGL");
+                config->SetBool("Window.Backend.VulkanAttempt", false);
+                config->Save();
+            }
+            break;
+        }
+#endif
+
 #ifdef ENABLE_DX11
         case WindowBackend::FAST3D_DXGI_DX11:
             ImGui_ImplDX11_Init(static_cast<ID3D11Device*>(mImpl.Dx11.Device),
@@ -184,6 +241,13 @@ void Fast3dGui::ImGuiBackendShutdown() {
         case WindowBackend::FAST3D_SDL_METAL:
             ImGui_ImplMetal_Shutdown();
             break;
+#endif
+#ifdef ENABLE_VULKAN
+        case WindowBackend::FAST3D_SDL_VULKAN: {
+            GfxRenderingAPIVK* api = (GfxRenderingAPIVK*)mInterpreter.lock()->GetCurrentRenderingAPI();
+            api->ShutdownImGui();
+            break;
+        }
 #endif
 #if defined(ENABLE_DX11) || defined(ENABLE_DX12)
         case WindowBackend::FAST3D_DXGI_DX11:
@@ -216,6 +280,13 @@ void Fast3dGui::ImGuiBackendNewFrame() {
             break;
         }
 #endif
+#ifdef ENABLE_VULKAN
+        case WindowBackend::FAST3D_SDL_VULKAN: {
+            GfxRenderingAPIVK* api = (GfxRenderingAPIVK*)mInterpreter.lock()->GetCurrentRenderingAPI();
+            api->NewFrame();
+            break;
+        }
+#endif
         default:
             break;
     }
@@ -225,6 +296,7 @@ void Fast3dGui::ImGuiWMNewFrame() {
     switch (mImpl.Backend) {
         case WindowBackend::FAST3D_SDL_OPENGL:
         case WindowBackend::FAST3D_SDL_METAL:
+        case WindowBackend::FAST3D_SDL_VULKAN:
             ImGui_ImplSDL2_NewFrame();
             break;
 #ifdef ENABLE_DX11
@@ -240,7 +312,8 @@ void Fast3dGui::ImGuiWMNewFrame() {
 // Bind ImGui's SDL2 gamepad backend to the controller(s) the
 // ControlDeck has already opened
 void Fast3dGui::RefreshImGuiGamepads() {
-    if (mImpl.Backend != WindowBackend::FAST3D_SDL_OPENGL && mImpl.Backend != WindowBackend::FAST3D_SDL_METAL) {
+    if (mImpl.Backend != WindowBackend::FAST3D_SDL_OPENGL && mImpl.Backend != WindowBackend::FAST3D_SDL_METAL &&
+        mImpl.Backend != WindowBackend::FAST3D_SDL_VULKAN) {
         return;
     }
 
@@ -258,6 +331,14 @@ void Fast3dGui::ImGuiRenderDrawData(ImDrawData* data) {
 #ifdef __APPLE__
         case WindowBackend::FAST3D_SDL_METAL: {
             GfxRenderingAPIMetal* api = (GfxRenderingAPIMetal*)mInterpreter.lock()->GetCurrentRenderingAPI();
+            api->RenderDrawData(data);
+            break;
+        }
+#endif
+
+#ifdef ENABLE_VULKAN
+        case WindowBackend::FAST3D_SDL_VULKAN: {
+            GfxRenderingAPIVK* api = (GfxRenderingAPIVK*)mInterpreter.lock()->GetCurrentRenderingAPI();
             api->RenderDrawData(data);
             break;
         }

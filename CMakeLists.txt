@@ -41,6 +41,16 @@ set(ADDITIONAL_LIB_INCLUDES "")
 option(INCLUDE_MPQ_SUPPORT "Enable StormLib and MPQ archive support" OFF)
 option(GBI_UCODE "Specify the GBI ucode version" F3DEX_GBI_2)
 
+# Vulkan backend (Fast3D). Default ON for Android, where the system loader
+# (libvulkan.so, API 24+) and NDK headers are always present; the backend is
+# still only registered at runtime when Vulkan_IsSupported() passes, and
+# OpenGL ES remains the default renderer. Opt-in elsewhere.
+if (CMAKE_SYSTEM_NAME STREQUAL "Android")
+    option(LUS_ENABLE_VULKAN "Enable the Vulkan rendering backend" ON)
+else()
+    option(LUS_ENABLE_VULKAN "Enable the Vulkan rendering backend" OFF)
+endif()
+
 # =========== Dependencies =============
 if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
     include(cmake/dependencies/windows-vcpkg.cmake)

@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 
+#include <cstring>
 #include <map>
 #include <unordered_map>
 
@@ -26,6 +27,7 @@
 #include "ship/resource/factory/ShaderFactory.h"
 #include "fast/interpreter.h"
 #include "ship/config/ConsoleVariable.h"
+#include "fast/backends/gfx_program_cache.h"
 
 namespace Fast {
 int GfxRenderingAPIOGL::GetMaxTextureSize() {
@@ -236,10 +238,20 @@ std::optional<std::string> opengl_include_fs(const std::string& path) {
     return *inc;
 }
 
+// PowerVR GPUs mis-render the mod()-based colour wrap emulation, so only they get the clamp() fallback.
+static bool IsPowerVRRenderer() {
+    static const bool sIsPowerVR = [] {
+        const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+        return renderer != nullptr && strstr(renderer, "PowerVR") != nullptr;
+    }();
+    return sIsPowerVR;
+}
+
 std::string GfxRenderingAPIOGL::BuildFsShader(const CCFeatures& cc_features) {
     prism::Processor processor;
     prism::ContextItems mContext = {
         { "VERTEX_SHADER", false },
+        { "powervr_wrap_fix", IsPowerVRRenderer() },
         { "o_c", M_ARRAY(cc_features.c, int, 2, 2, 4) },
         { "o_alpha", cc_features.opt_alpha },
         { "o_fog", cc_features.opt_fog },
@@ -412,6 +424,10 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     const GLint lengths[2] = { (GLint)vs_buf.size(), (GLint)fs_buf.size() };
     GLint success;
 
+#ifdef __ANDROID__
+    GLuint shader_program = GfxProgramCache::Load(vs_buf, fs_buf);
+    if (shader_program == 0) {
+#endif
     GLuint vertex_shader = glCreateShader(GL_VERTEX_SHADER);
     glShaderSource(vertex_shader, 1, &sources[0], &lengths[0]);
     glCompileShader(vertex_shader);
@@ -440,10 +456,23 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
         abort();
     }
 
+#ifdef __ANDROID__
+    shader_program = glCreateProgram();
+    glProgramParameteri(shader_program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+#else
     GLuint shader_program = glCreateProgram();
+#endif
     glAttachShader(shader_program, vertex_shader);
     glAttachShader(shader_program, fragment_shader);
     glLinkProgram(shader_program);
+#ifdef __ANDROID__
+    glDetachShader(shader_program, vertex_shader);
+    glDetachShader(shader_program, fragment_shader);
+    glDeleteShader(vertex_shader);
+    glDeleteShader(fragment_shader);
+    GfxProgramCache::Store(shader_program, vs_buf, fs_buf);
+    }
+#endif
 
     size_t cnt = 0;
 

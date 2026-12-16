@@ -134,6 +134,21 @@ endif()
 
 target_link_libraries(libultraship PUBLIC prism monocypher)
 
+if (LUS_ENABLE_VULKAN)
+    # VK_NO_PROTOTYPES: Vulkan is dlopen'ed at runtime (see gfx_vulkan.cpp),
+    # never linked, so a broken/missing system Vulkan loader cannot stop
+    # the game library from loading on the OpenGL ES path.
+    target_compile_definitions(libultraship PRIVATE ENABLE_VULKAN VK_NO_PROTOTYPES)
+    # shaderc is a static archive of libshaderc + glslang +
+    # SPIRV-Tools; its headers are needed to compile gfx_vulkan.cpp.
+    target_link_libraries(libultraship PRIVATE shaderc)
+    if (NOT CMAKE_SYSTEM_NAME STREQUAL "Android")
+        # Headers only; the loader itself is dlopen'ed at runtime.
+        find_package(Vulkan REQUIRED)
+        target_include_directories(libultraship PRIVATE ${Vulkan_INCLUDE_DIRS})
+    endif()
+endif()
+
 if(ENABLE_SCRIPTING)
     target_link_libraries(libultraship PUBLIC libtcc libtcc1)
     target_compile_definitions(libultraship PUBLIC ENABLE_SCRIPTING)
