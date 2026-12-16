@@ -958,6 +958,15 @@ void GfxRenderingAPIVK::DestroySwapchainViews() {
         vkDestroyImageView(mDevice, view, nullptr);
     }
     mSwapchainViews.clear();
+    // fb 0 aliases a swapchain view/framebuffer: never leave it pointing at
+    // a destroyed handle (a failed recreate would otherwise draw through a
+    // dangling VkFramebuffer). NewFrame re-aliases it after acquire.
+    if (!mFramebuffers.empty()) {
+        mFramebuffers[0].mFramebuffer = VK_NULL_HANDLE;
+        TextureDataVK& tex = mTextures[mFramebuffers[0].mTextureId];
+        tex.view = VK_NULL_HANDLE;
+        tex.image = VK_NULL_HANDLE;
+    }
 }
 
 bool GfxRenderingAPIVK::CreateSwapchain(uint32_t width, uint32_t height) {
@@ -969,12 +978,22 @@ bool GfxRenderingAPIVK::CreateSwapchain(uint32_t width, uint32_t height) {
     DestroySwapchainViews();
 
     VkSurfaceCapabilitiesKHR caps;
-    VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(mPhysicalDevice, mSurface, &caps));
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(mPhysicalDevice, mSurface, &caps) != VK_SUCCESS) {
+        SPDLOG_ERROR("Vulkan: surface capabilities query failed; will retry when the surface returns");
+        mSwapchainNeedsRecreate = true;
+        return false;
+    }
 
     uint32_t formatCount = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(mPhysicalDevice, mSurface, &formatCount, nullptr);
+    if (formatCount == 0) {
+        SPDLOG_ERROR("Vulkan: surface reports no formats; will retry when the surface returns");
+        mSwapchainNeedsRecreate = true;
+        return false;
+    }
     std::vector<VkSurfaceFormatKHR> formats(formatCount);
     vkGetPhysicalDeviceSurfaceFormatsKHR(mPhysicalDevice, mSurface, &formatCount, formats.data());
+    formats.resize(formatCount);
 
     VkSurfaceFormatKHR chosen = formats[0];
     for (const auto& f : formats) {
@@ -986,12 +1005,45 @@ bool GfxRenderingAPIVK::CreateSwapchain(uint32_t width, uint32_t height) {
     }
     mSwapchainFormat = chosen.format;
 
-    VkExtent2D extent = caps.currentExtent;
-    if (extent.width == UINT32_MAX) {
+    // Orientation (the portrait/glitch bug): this app renders unrotated
+    // landscape content. caps.currentTransform on a portrait-natural phone
+    // in landscape is ROTATE_90/270, and declaring it as preTransform tells
+    // the presentation engine the images are ALREADY pre-rotated -- so the
+    // compositor presented our landscape frame as a portrait one. Declare
+    // IDENTITY instead (when supported) and let the compositor rotate;
+    // the compositor rotates our landscape image to the panel.
+    // Only fall back to currentTransform/currentExtent when IDENTITY is
+    // not supported, matching the surface's own extent in that case.
+    const bool identitySupported =
+        (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0;
+    const VkSurfaceTransformFlagBitsKHR preTransform =
+        identitySupported ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+    // Extent: currentExtent is authoritative when defined (it is the
+    // surface size in the app's logical orientation); only when it is
+    // UINT32_MAX does the app choose, from the drawable size clamped to
+    // the surface limits.
+    VkExtent2D extent;
+    if (caps.currentExtent.width == UINT32_MAX) {
         extent = { std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width),
                    std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height) };
+    } else {
+        extent = caps.currentExtent;
     }
     mSwapchainExtent = extent;
+    mSwapchainDrawableExtent = { width, height };
+    mSwapchainPreTransform = preTransform;
+    if (!identitySupported) {
+        SPDLOG_WARN("Vulkan: IDENTITY preTransform unsupported; falling back to currentTransform without "
+                    "pre-rotation (image may present rotated)");
+    }
+    if (extent.width != width || extent.height != height) {
+        SPDLOG_WARN("Vulkan: swapchain extent {}x{} differs from drawable {}x{}", extent.width, extent.height,
+                    width, height);
+    }
+    SPDLOG_INFO("Vulkan: swapchain drawable {}x{} currentExtent {}x{} extent {}x{} currentTransform {} "
+                "supportedTransforms {} preTransform {}",
+                width, height, caps.currentExtent.width, caps.currentExtent.height, extent.width, extent.height,
+                (uint32_t)caps.currentTransform, (uint32_t)caps.supportedTransforms, (uint32_t)preTransform);
 
     uint32_t imageCount = std::max(caps.minImageCount + 1, 3u);
     if (caps.maxImageCount > 0) {
@@ -1009,7 +1061,7 @@ bool GfxRenderingAPIVK::CreateSwapchain(uint32_t width, uint32_t height) {
                       VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) &
                      caps.supportedUsageFlags;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform = caps.currentTransform;
+    sci.preTransform = preTransform;
     sci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
                                ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
                                : ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
@@ -1033,6 +1085,11 @@ bool GfxRenderingAPIVK::CreateSwapchain(uint32_t width, uint32_t height) {
 
     uint32_t count = 0;
     vkGetSwapchainImagesKHR(mDevice, mSwapchain, &count, nullptr);
+    if (count == 0) {
+        SPDLOG_ERROR("Vulkan: swapchain reports no images; will retry when the surface returns");
+        mSwapchainNeedsRecreate = true;
+        return false;
+    }
     mSwapchainImages.resize(count);
     vkGetSwapchainImagesKHR(mDevice, mSwapchain, &count, mSwapchainImages.data());
 
@@ -1041,6 +1098,18 @@ bool GfxRenderingAPIVK::CreateSwapchain(uint32_t width, uint32_t height) {
         mSwapchainViews[i] = CreateImageView(mSwapchainImages[i], mSwapchainFormat, VK_IMAGE_ASPECT_COLOR_BIT, 1);
     }
     mSwapchainImageUsed.assign(count, false);
+    // Present-wait semaphores are per swapchain image, not per frame slot:
+    // a slot semaphore reused while its present is still pending is UB.
+    for (VkSemaphore sem : mRenderFinishedSemaphores) {
+        vkDestroySemaphore(mDevice, sem, nullptr);
+    }
+    mRenderFinishedSemaphores.assign(count, VK_NULL_HANDLE);
+    {
+        VkSemaphoreCreateInfo semInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        for (uint32_t i = 0; i < count; i++) {
+            VK_CHECK(vkCreateSemaphore(mDevice, &semInfo, nullptr, &mRenderFinishedSemaphores[i]));
+        }
+    }
 
     mSwapchainNeedsRecreate = false;
     RebuildScreenFramebuffer();
@@ -1092,6 +1161,10 @@ void GfxRenderingAPIVK::RebuildScreenFramebuffer() {
     for (VkFramebuffer f : mSwapchainFramebuffers) {
         vkDestroyFramebuffer(mDevice, f, nullptr);
     }
+    mSwapchainFramebuffers.clear();
+    fb.mFramebuffer = VK_NULL_HANDLE; // re-aliased by NewFrame after acquire
+    tex.view = VK_NULL_HANDLE;
+    tex.image = VK_NULL_HANDLE;
     mSwapchainFramebuffers.resize(mSwapchainViews.size());
     for (size_t i = 0; i < mSwapchainViews.size(); i++) {
         VkImageView attachments[2] = { mSwapchainViews[i], fb.mDepthView };
@@ -1604,12 +1677,19 @@ void GfxRenderingAPIVK::NewFrame() {
     mImageAcquired = false;
 
     if (!mSurfaceValid || mSurface == VK_NULL_HANDLE) {
-        // Backgrounded (Android): record nothing, present nothing. The frame
-        // still runs through ImGui so input/logic stay consistent; EndFrame
-        // submits no swapchain work while mImageAcquired is false.
-        mFrameActive = false;
-        ImGui_ImplVulkan_NewFrame();
-        return;
+        // Backgrounded (Android): record nothing, present nothing. But if
+        // the window is shown again (resume raced the SDL foreground
+        // event, or surface creation failed once), retry the restore
+        // instead of staying black forever.
+        const Uint32 windowFlags = SDL_GetWindowFlags(mWindow);
+        if ((windowFlags & SDL_WINDOW_SHOWN) && !(windowFlags & SDL_WINDOW_MINIMIZED)) {
+            OnSurfaceRestored();
+        }
+        if (!mSurfaceValid || mSurface == VK_NULL_HANDLE) {
+            mFrameActive = false;
+            ImGui_ImplVulkan_NewFrame();
+            return;
+        }
     }
 
     // Swapchain housekeeping
@@ -1620,8 +1700,12 @@ void GfxRenderingAPIVK::NewFrame() {
         ImGui_ImplVulkan_NewFrame();
         return;
     }
-    if (mSwapchainNeedsRecreate || mSwapchain == VK_NULL_HANDLE || (uint32_t)dw != mSwapchainExtent.width ||
-        (uint32_t)dh != mSwapchainExtent.height) {
+    // Compare against the drawable size the swapchain was built for, not
+    // the image extent: with a rotated surface the two legitimately differ,
+    // and comparing extent recreated the swapchain (device-wait-idle +
+    // destroy) every single frame.
+    if (mSwapchainNeedsRecreate || mSwapchain == VK_NULL_HANDLE || (uint32_t)dw != mSwapchainDrawableExtent.width ||
+        (uint32_t)dh != mSwapchainDrawableExtent.height) {
         if (!CreateSwapchain((uint32_t)dw, (uint32_t)dh)) {
             mFrameActive = false;
             ImGui_ImplVulkan_NewFrame();
@@ -1629,22 +1713,43 @@ void GfxRenderingAPIVK::NewFrame() {
         }
     }
 
-    VkResult acquire = vkAcquireNextImageKHR(mDevice, mSwapchain, UINT64_MAX, slot.imageAvailable, VK_NULL_HANDLE,
-                                             &mSwapchainImageIndex);
+    // Bounded wait: an infinite acquire on a dead surface/present queue
+    // hangs the main thread into an ANR with no log line.
+    VkResult acquire = vkAcquireNextImageKHR(mDevice, mSwapchain, 1000000000ull, slot.imageAvailable,
+                                             VK_NULL_HANDLE, &mSwapchainImageIndex);
     if (acquire == VK_ERROR_OUT_OF_DATE_KHR) {
         // On error the semaphore is not signaled, so re-acquiring with it is
         // safe. VK_SUBOPTIMAL_KHR is a success (semaphore signaled): keep the
         // image and let present trigger the recreate instead.
         if (CreateSwapchain((uint32_t)dw, (uint32_t)dh)) {
-            acquire = vkAcquireNextImageKHR(mDevice, mSwapchain, UINT64_MAX, slot.imageAvailable, VK_NULL_HANDLE,
-                                            &mSwapchainImageIndex);
+            acquire = vkAcquireNextImageKHR(mDevice, mSwapchain, 1000000000ull, slot.imageAvailable,
+                                            VK_NULL_HANDLE, &mSwapchainImageIndex);
         }
     }
-    if (acquire == VK_SUBOPTIMAL_KHR) {
-        mSwapchainNeedsRecreate = true;
-    }
+    // VK_SUBOPTIMAL_KHR alone must NOT trigger a recreate: with
+    // preTransform=IDENTITY on a rotated surface it is reported every
+    // frame permanently, and recreating on it meant device-wait-idle +
+    // swapchain destroy/recreate per frame (glitch, then the driver
+    // giving up to the home screen). Only OUT_OF_DATE (handled above)
+    // or a real drawable-size change recreates.
     if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) {
         SPDLOG_ERROR("Vulkan: vkAcquireNextImageKHR failed ({})", (int)acquire);
+        mFrameActive = false;
+        ImGui_ImplVulkan_NewFrame();
+        if (acquire == VK_ERROR_SURFACE_LOST_KHR) {
+            // The surface itself is gone: recreating a swapchain on it
+            // would query caps on a dead surface. Tear down and let the
+            // foreground retry below rebuild surface+swapchain.
+            OnSurfaceLost();
+        } else {
+            mSwapchainNeedsRecreate = true;
+        }
+        return;
+    }
+    if (mSwapchainImageIndex >= mSwapchainImages.size() ||
+        mSwapchainImageIndex >= mSwapchainFramebuffers.size()) {
+        SPDLOG_ERROR("Vulkan: acquired image index {} out of range ({} images)", mSwapchainImageIndex,
+                     mSwapchainImages.size());
         mSwapchainNeedsRecreate = true;
         mFrameActive = false;
         ImGui_ImplVulkan_NewFrame();
@@ -1672,6 +1777,9 @@ void GfxRenderingAPIVK::RenderDrawData(ImDrawData* drawData) {
     }
     EnsurePassActive(0);
     FramebufferVK& fb = mFramebuffers[0];
+    if (!fb.mPassActive || fb.mCommandBuffer == VK_NULL_HANDLE) {
+        return;
+    }
     ImGui_ImplVulkan_RenderDrawData(drawData, fb.mCommandBuffer);
     // ImGui leaves arbitrary pipeline/descriptor/viewport state behind
     fb.mLastPipeline = VK_NULL_HANDLE;
@@ -2181,8 +2289,14 @@ void GfxRenderingAPIVK::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_
     if (mShaderProgram == nullptr || !mFrameActive) {
         return;
     }
+    if (mCurrentFramebuffer < 0 || mCurrentFramebuffer >= (int)mFramebuffers.size()) {
+        return;
+    }
     EnsurePassActive(mCurrentFramebuffer);
     FramebufferVK& fb = mFramebuffers[mCurrentFramebuffer];
+    if (!fb.mPassActive || fb.mCommandBuffer == VK_NULL_HANDLE) {
+        return;
+    }
     FrameSlot& slot = mFrames[mFrameSlot];
     VkCommandBuffer cmd = fb.mCommandBuffer;
 
@@ -2299,6 +2413,13 @@ void GfxRenderingAPIVK::StartFrame() {
 }
 
 void GfxRenderingAPIVK::EnsurePassActive(int fbId) {
+    if (fbId < 0 || fbId >= (int)mFramebuffers.size()) {
+        return;
+    }
+    if (fbId == 0 && (!mImageAcquired || mSwapchainImageIndex >= mSwapchainImages.size() ||
+                      mSwapchainImageIndex >= mSwapchainImageUsed.size())) {
+        return; // no acquired swapchain image to draw into this frame
+    }
     FramebufferVK& fb = mFramebuffers[fbId];
     if (fb.mPassActive) {
         return;
@@ -2905,22 +3026,44 @@ void GfxRenderingAPIVK::EndFrame() {
     si.pWaitDstStageMask = &waitStage;
     si.commandBufferCount = (uint32_t)cmds.size();
     si.pCommandBuffers = cmds.data();
+    VkSemaphore renderFinished = mSwapchainImageIndex < mRenderFinishedSemaphores.size()
+                                     ? mRenderFinishedSemaphores[mSwapchainImageIndex]
+                                     : slot.renderFinished;
     si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &slot.renderFinished;
-    VK_CHECK(vkQueueSubmit(mQueue, 1, &si, slot.fence));
+    si.pSignalSemaphores = &renderFinished;
+    const VkResult submit = vkQueueSubmit(mQueue, 1, &si, slot.fence);
+    if (submit != VK_SUCCESS) {
+        // Do not mark the fence in flight: it will never signal, and the
+        // next NewFrame would wait on it forever (silent ANR).
+        SPDLOG_ERROR("Vulkan: vkQueueSubmit failed ({}); skipping present", (int)submit);
+        mImageAcquired = false;
+        mSwapchainNeedsRecreate = true;
+        for (auto& fb : mFramebuffers) {
+            fb.mCommandBuffer = VK_NULL_HANDLE;
+            fb.mPassActive = false;
+            fb.mHasEnded = false;
+        }
+        mDrawnFramebuffers.clear();
+        mFrameActive = false;
+        mFrameSlot = (mFrameSlot + 1) % VK_FRAMES_IN_FLIGHT;
+        return;
+    }
     slot.fenceInFlight = true;
 
     VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
     pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &slot.renderFinished;
+    pi.pWaitSemaphores = &renderFinished;
     pi.swapchainCount = 1;
     pi.pSwapchains = &mSwapchain;
     pi.pImageIndices = &mSwapchainImageIndex;
     VkResult present = vkQueuePresentKHR(mQueue, &pi);
     mImageAcquired = false;
-    if (present == VK_ERROR_OUT_OF_DATE_KHR || present == VK_SUBOPTIMAL_KHR) {
+    if (present == VK_ERROR_SURFACE_LOST_KHR) {
+        SPDLOG_ERROR("Vulkan: surface lost at present; tearing down for foreground restore");
+        OnSurfaceLost();
+    } else if (present == VK_ERROR_OUT_OF_DATE_KHR) {
         mSwapchainNeedsRecreate = true;
-    } else if (present != VK_SUCCESS) {
+    } else if (present != VK_SUCCESS && present != VK_SUBOPTIMAL_KHR) {
         SPDLOG_ERROR("Vulkan: vkQueuePresentKHR failed ({})", (int)present);
         mSwapchainNeedsRecreate = true;
     }
@@ -3057,16 +3200,23 @@ void GfxRenderingAPIVK::OnSurfaceLost() {
     mSwapchainNeedsRecreate = true;
     mImageAcquired = false;
     mFrameActive = false;
+    mSwapchainExtent = {};
+    mSwapchainDrawableExtent = {};
+    mSwapchainImageIndex = 0;
     if (!mFramebuffers.empty()) {
         mFramebuffers[0].mFramebuffer = VK_NULL_HANDLE;
         TextureDataVK& tex = mTextures[mFramebuffers[0].mTextureId];
+        if (tex.imguiSet != VK_NULL_HANDLE && mImGuiInitialized) {
+            ImGui_ImplVulkan_RemoveTexture(tex.imguiSet);
+            tex.imguiSet = VK_NULL_HANDLE;
+        }
         tex.view = VK_NULL_HANDLE;
         tex.image = VK_NULL_HANDLE;
     }
 }
 
 void GfxRenderingAPIVK::OnSurfaceRestored() {
-    if (!mDeviceReady || mSurfaceValid) {
+    if (!mDeviceReady || (mSurfaceValid && mSurface != VK_NULL_HANDLE)) {
         return;
     }
     SPDLOG_INFO("Vulkan: surface restored (foreground); recreating surface and swapchain");

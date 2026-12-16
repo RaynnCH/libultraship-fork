@@ -292,10 +292,13 @@ class GfxRenderingAPIVK final : public GfxRenderingAPI {
     VkSwapchainKHR mSwapchain = VK_NULL_HANDLE;
     VkFormat mSwapchainFormat = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D mSwapchainExtent = {};
+    VkExtent2D mSwapchainDrawableExtent = {}; // drawable size it was built for
+    VkSurfaceTransformFlagBitsKHR mSwapchainPreTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     std::vector<VkImage> mSwapchainImages;
     std::vector<VkImageView> mSwapchainViews;
     std::vector<VkFramebuffer> mSwapchainFramebuffers;
     std::vector<bool> mSwapchainImageUsed; // first-use layout tracking
+    std::vector<VkSemaphore> mRenderFinishedSemaphores; // per swapchain image
     uint32_t mSwapchainImageIndex = 0;
     bool mSwapchainNeedsRecreate = false;
     bool mFrameActive = false;
