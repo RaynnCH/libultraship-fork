@@ -653,6 +653,44 @@ static uint32_t GetEffectiveLineSize(uint32_t lineSizeBytes, uint32_t fullImageL
     return tileLineSizeBytes;
 }
 
+
+// Bound a strided texture decode to the source allocation. height is derived
+// from line_size_bytes while reads stride by full_image_line_size_bytes, so
+// span=(height-1)*full+line can far exceed size_bytes when the two disagree
+// (stale tile state, TMEM slot collision, bogus DL stride). For OTR resources
+// the allocation size is known exactly: clamp height to what actually fits
+// instead of reading past the end into an unmapped page (title-screen IA16
+// SIGSEGV, fault on the alpha byte addr[2*clrIdx+1]).
+static uint32_t ClampStridedTextureHeight(const char* fmt, int tile, const uint8_t* addr,
+                                          const RawTexMetadata* metadata, bool importReplacement,
+                                          uint32_t widthBytes, uint32_t& fullBytes, uint32_t height,
+                                          uint32_t sizeBytes) {
+    if (height == 0 || widthBytes == 0) {
+        return 0;
+    }
+    if (fullBytes < widthBytes) {
+        fullBytes = widthBytes;
+    }
+    uint64_t span = (uint64_t)(height - 1) * fullBytes + widthBytes;
+    if (!importReplacement && metadata != nullptr && metadata->resource != nullptr) {
+        const uint8_t* base = metadata->resource->ImageData;
+        uint64_t avail = metadata->resource->ImageDataSize;
+        if (base == nullptr || addr < base || (uint64_t)(addr - base) >= avail) {
+            SPDLOG_WARN("{}: tile {} addr outside resource allocation (size={} line={} full={} height={}), skipping",
+                        fmt, tile, sizeBytes, widthBytes, fullBytes, height);
+            return 0;
+        }
+        avail -= (uint64_t)(addr - base);
+        if (span > avail) {
+            uint32_t clamped = avail >= widthBytes ? (uint32_t)(1 + (avail - widthBytes) / fullBytes) : 0;
+            SPDLOG_WARN("{}: tile {} stride span {} exceeds resource bytes {} (size={} line={} full={} height={} -> {}), clamping",
+                        fmt, tile, span, avail, sizeBytes, widthBytes, fullBytes, height, clamped);
+            height = clamped;
+        }
+    }
+    return height;
+}
+
 static uint32_t GetTileSizeFromCoordinates(float low, float high) {
     // An unset tile (high <= low) defines no region; return 0 so callers skip the tile-region clamp
     // instead of collapsing the texture to the phantom 1-texel size the +4 formula would yield.
@@ -722,6 +760,11 @@ void Interpreter::ImportTextureRgba16(int tile, bool importReplacement) {
     // A single line of pixels should not equal the entire image (height == 1 non-withstanding)
     if (fullImageLineSizeBytes == sizeBytes) {
         fullImageLineSizeBytes = width * 2;
+    }
+
+    height = ClampStridedTextureHeight("ImportTextureRgba16", tile, addr, metadata, importReplacement, widthBytes, fullImageLineSizeBytes, height, sizeBytes);
+    if (height == 0) {
+        return;
     }
 
     uint32_t i = 0;
@@ -798,6 +841,11 @@ void Interpreter::ImportTextureRgba32(int tile, bool importReplacement) {
         full_image_line_size_bytes = width * 4;
     }
 
+    height = ClampStridedTextureHeight("ImportTextureRgba32", tile, addr, metadata, importReplacement, widthBytes, full_image_line_size_bytes, height, size_bytes);
+    if (height == 0) {
+        return;
+    }
+
     // Copy pixel by pixel, respecting full image stride (handles sub-tile loads)
     uint32_t fullImageStridePixels = full_image_line_size_bytes / 4;
     uint32_t i = 0;
@@ -838,6 +886,11 @@ void Interpreter::ImportTextureIA4(int tile, bool importReplacement) {
 
     if (fullImageLineSizeBytes == sizeBytes) {
         fullImageLineSizeBytes = widthBytes;
+    }
+
+    height = ClampStridedTextureHeight("ImportTextureIA4", tile, addr, metadata, importReplacement, widthBytes, fullImageLineSizeBytes, height, sizeBytes);
+    if (height == 0) {
+        return;
     }
 
     uint32_t i = 0;
@@ -884,6 +937,11 @@ void Interpreter::ImportTextureIA8(int tile, bool importReplacement) {
         fullImageLineSizeBytes = width;
     }
 
+    height = ClampStridedTextureHeight("ImportTextureIA8", tile, addr, metadata, importReplacement, width, fullImageLineSizeBytes, height, sizeBytes);
+    if (height == 0) {
+        return;
+    }
+
     uint32_t i = 0;
     for (uint32_t y = 0; y < height; y++) {
         for (uint32_t x = 0; x < width; x++) {
@@ -926,6 +984,11 @@ void Interpreter::ImportTextureIA16(int tile, bool importReplacement) {
     // A single line of pixels should not equal the entire image (height == 1 non-withstanding)
     if (full_image_line_size_bytes == size_bytes) {
         full_image_line_size_bytes = width * 2;
+    }
+
+    height = ClampStridedTextureHeight("ImportTextureIA16", tile, addr, metadata, importReplacement, widthBytes, full_image_line_size_bytes, height, size_bytes);
+    if (height == 0) {
+        return;
     }
 
     uint32_t i = 0;
@@ -978,6 +1041,11 @@ void Interpreter::ImportTextureI4(int tile, bool importReplacement) {
         fullImageLineSizeBytes = width / 2;
     }
 
+    height = ClampStridedTextureHeight("ImportTextureI4", tile, addr, metadata, importReplacement, widthBytes, fullImageLineSizeBytes, height, sizeBytes);
+    if (height == 0) {
+        return;
+    }
+
     uint32_t i = 0;
 
     for (uint32_t y = 0; y < height; y++) {
@@ -1026,6 +1094,11 @@ void Interpreter::ImportTextureI8(int tile, bool importReplacement) {
 
     if (fullImageLineSizeBytes == sizeBytes) {
         fullImageLineSizeBytes = width;
+    }
+
+    height = ClampStridedTextureHeight("ImportTextureI8", tile, addr, metadata, importReplacement, width, fullImageLineSizeBytes, height, sizeBytes);
+    if (height == 0) {
+        return;
     }
 
     uint32_t i = 0;
@@ -1155,6 +1228,22 @@ void Interpreter::ImportTextureCi8(int tile, bool importReplacement) {
         return;
     }
 
+    if (lineSizeBytes == 0) {
+        return;
+    }
+    if (fullImageLineSizeBytes < lineSizeBytes) {
+        fullImageLineSizeBytes = lineSizeBytes;
+    }
+    // Bound the strided read to the resource allocation (same overread class as IA16).
+    {
+        uint32_t rows = sizeBytes / lineSizeBytes;
+        rows = ClampStridedTextureHeight("ImportTextureCi8", tile, addr, metadata, importReplacement, lineSizeBytes,
+                                         fullImageLineSizeBytes, rows, sizeBytes);
+        if (rows == 0) {
+            return;
+        }
+        sizeBytes = rows * lineSizeBytes;
+    }
     for (uint32_t i = 0, j = 0; i < sizeBytes; j += fullImageLineSizeBytes - lineSizeBytes) {
         for (uint32_t k = 0; k < lineSizeBytes; i++, k++, j++) {
             uint8_t idx = addr[j];
