@@ -588,6 +588,16 @@ GLuint GfxRenderingAPIOGL::NewTexture() {
 
 void GfxRenderingAPIOGL::DeleteTexture(uint32_t texID) {
     glDeleteTextures(1, &texID);
+    // The driver may hand this id out again; forget it was ever bound so the
+    // next SelectTexture really binds instead of trusting a stale cache.
+    for (int tile = 0; tile < SHADER_MAX_TEXTURES; tile++) {
+        if (mLastBoundTextures[tile] == texID) {
+            mLastBoundTextures[tile] = 0;
+        }
+    }
+    if (texID < textures.size()) {
+        textures[texID] = TextureInfo{};
+    }
 }
 
 void GfxRenderingAPIOGL::SelectTexture(int tile, GLuint texture_id) {
@@ -605,11 +615,23 @@ void GfxRenderingAPIOGL::SelectTexture(int tile, GLuint texture_id) {
 
 void GfxRenderingAPIOGL::UploadTexture(const uint8_t* rgba32_buf, uint32_t width, uint32_t height) {
     if (width == 0 || height == 0) {
+        mLastUploadSizeBytes = 0;
         return;
     }
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba32_buf);
-    textures[mCurrentTextureIds[mCurrentTile]].width = width;
-    textures[mCurrentTextureIds[mCurrentTile]].height = height;
+    TextureInfo& info = textures[mCurrentTextureIds[mCurrentTile]];
+    info.width = width;
+    info.height = height;
+    mLastUploadSizeBytes = width * height * 4;
+    // HD mod textures sampled far away otherwise read the full-size image for
+    // every fragment (GPU cache thrash and shimmer). Mipmaps fix that, but
+    // only in Linear mode: Three-Point samples the base level by design, and
+    // vanilla-sized textures are left exactly as before.
+    info.has_mipmaps = mCurrentFilterMode == FILTER_LINEAR && width >= 128 && height >= 128;
+    if (info.has_mipmaps) {
+        glGenerateMipmap(GL_TEXTURE_2D);
+        mLastUploadSizeBytes += mLastUploadSizeBytes / 3;
+    }
 }
 
 #ifdef USE_OPENGLES
@@ -636,7 +658,10 @@ void GfxRenderingAPIOGL::SetSamplerParameters(int tile, bool linear_filter, uint
         glActiveTexture(GL_TEXTURE0 + tile);
     }
     const GLint filter = linear_filter && mCurrentFilterMode == FILTER_LINEAR ? GL_LINEAR : GL_NEAREST;
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    const uint32_t textureId = mCurrentTextureIds[tile];
+    const bool hasMipmaps = textureId < textures.size() && textures[textureId].has_mipmaps;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                    filter == GL_LINEAR && hasMipmaps ? GL_LINEAR_MIPMAP_LINEAR : filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     textures[mCurrentTextureIds[tile]].filtering = !linear_filter ? FILTER_LINEAR : FILTER_THREE_POINT;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gfx_cm_to_opengl(cms));

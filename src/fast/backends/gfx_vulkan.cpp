@@ -144,6 +144,7 @@ PFN_vkGetDeviceQueue vkGetDeviceQueue = nullptr;
 PFN_vkGetImageMemoryRequirements vkGetImageMemoryRequirements = nullptr;
 PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
 PFN_vkGetPhysicalDeviceFeatures vkGetPhysicalDeviceFeatures = nullptr;
+PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties = nullptr;
 PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties = nullptr;
 PFN_vkGetPhysicalDeviceProperties vkGetPhysicalDeviceProperties = nullptr;
 PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties = nullptr;
@@ -254,6 +255,7 @@ bool Vulkan_LoadLibrary() {
     vkGetImageMemoryRequirements = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(dlsym(gVulkanLib, "vkGetImageMemoryRequirements"));
     vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(gVulkanLib, "vkGetInstanceProcAddr"));
     vkGetPhysicalDeviceFeatures = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(dlsym(gVulkanLib, "vkGetPhysicalDeviceFeatures"));
+    vkGetPhysicalDeviceFormatProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(dlsym(gVulkanLib, "vkGetPhysicalDeviceFormatProperties"));
     vkGetPhysicalDeviceMemoryProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(dlsym(gVulkanLib, "vkGetPhysicalDeviceMemoryProperties"));
     vkGetPhysicalDeviceProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(dlsym(gVulkanLib, "vkGetPhysicalDeviceProperties"));
     vkGetPhysicalDeviceQueueFamilyProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(dlsym(gVulkanLib, "vkGetPhysicalDeviceQueueFamilyProperties"));
@@ -351,6 +353,7 @@ bool Vulkan_LoadLibrary() {
     if (vkGetImageMemoryRequirements == nullptr) { SPDLOG_WARN("Vulkan: missing symbol vkGetImageMemoryRequirements"); ok = false; }
     if (vkGetInstanceProcAddr == nullptr) { SPDLOG_WARN("Vulkan: missing symbol vkGetInstanceProcAddr"); ok = false; }
     if (vkGetPhysicalDeviceFeatures == nullptr) { SPDLOG_WARN("Vulkan: missing symbol vkGetPhysicalDeviceFeatures"); ok = false; }
+    if (vkGetPhysicalDeviceFormatProperties == nullptr) { SPDLOG_WARN("Vulkan: missing symbol vkGetPhysicalDeviceFormatProperties"); ok = false; }
     if (vkGetPhysicalDeviceMemoryProperties == nullptr) { SPDLOG_WARN("Vulkan: missing symbol vkGetPhysicalDeviceMemoryProperties"); ok = false; }
     if (vkGetPhysicalDeviceProperties == nullptr) { SPDLOG_WARN("Vulkan: missing symbol vkGetPhysicalDeviceProperties"); ok = false; }
     if (vkGetPhysicalDeviceQueueFamilyProperties == nullptr) { SPDLOG_WARN("Vulkan: missing symbol vkGetPhysicalDeviceQueueFamilyProperties"); ok = false; }
@@ -698,32 +701,53 @@ uint32_t GfxRenderingAPIVK::FindMemoryType(uint32_t typeBits, VkMemoryPropertyFl
         }
     }
     SPDLOG_ERROR("Vulkan: no suitable memory type (bits {:x}, props {:x})", typeBits, (uint32_t)props);
-    return 0;
+    return UINT32_MAX;
 }
 
-void GfxRenderingAPIVK::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
+bool GfxRenderingAPIVK::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
                                      VkBuffer& buffer, VkDeviceMemory& memory, uint8_t** mapped) {
+    buffer = VK_NULL_HANDLE;
+    memory = VK_NULL_HANDLE;
+    if (mapped != nullptr) {
+        *mapped = nullptr;
+    }
     VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     bi.size = size;
     bi.usage = usage;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VK_CHECK(vkCreateBuffer(mDevice, &bi, nullptr, &buffer));
+    if (vkCreateBuffer(mDevice, &bi, nullptr, &buffer) != VK_SUCCESS) {
+        SPDLOG_ERROR("Vulkan: vkCreateBuffer failed ({} bytes)", (uint64_t)size);
+        buffer = VK_NULL_HANDLE;
+        return false;
+    }
 
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(mDevice, buffer, &req);
     VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, props);
-    VK_CHECK(vkAllocateMemory(mDevice, &ai, nullptr, &memory));
-    VK_CHECK(vkBindBufferMemory(mDevice, buffer, memory, 0));
-
-    if (mapped != nullptr) {
-        VK_CHECK(vkMapMemory(mDevice, memory, 0, VK_WHOLE_SIZE, 0, (void**)mapped));
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(mDevice, &ai, nullptr, &memory) != VK_SUCCESS ||
+        vkBindBufferMemory(mDevice, buffer, memory, 0) != VK_SUCCESS ||
+        (mapped != nullptr && vkMapMemory(mDevice, memory, 0, VK_WHOLE_SIZE, 0, (void**)mapped) != VK_SUCCESS)) {
+        SPDLOG_ERROR("Vulkan: buffer memory allocation failed ({} bytes)", (uint64_t)req.size);
+        vkDestroyBuffer(mDevice, buffer, nullptr);
+        if (memory != VK_NULL_HANDLE) {
+            vkFreeMemory(mDevice, memory, nullptr);
+        }
+        buffer = VK_NULL_HANDLE;
+        memory = VK_NULL_HANDLE;
+        if (mapped != nullptr) {
+            *mapped = nullptr;
+        }
+        return false;
     }
+    return true;
 }
 
-void GfxRenderingAPIVK::CreateImage(uint32_t width, uint32_t height, uint32_t mips, VkSampleCountFlagBits samples,
+bool GfxRenderingAPIVK::CreateImage(uint32_t width, uint32_t height, uint32_t mips, VkSampleCountFlagBits samples,
                                     VkFormat format, VkImageUsageFlags usage, VkImage& image, VkDeviceMemory& memory) {
+    image = VK_NULL_HANDLE;
+    memory = VK_NULL_HANDLE;
     VkImageCreateInfo ii = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.extent = { width, height, 1 };
@@ -735,15 +759,31 @@ void GfxRenderingAPIVK::CreateImage(uint32_t width, uint32_t height, uint32_t mi
     ii.usage = usage;
     ii.samples = samples;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VK_CHECK(vkCreateImage(mDevice, &ii, nullptr, &image));
+    if (vkCreateImage(mDevice, &ii, nullptr, &image) != VK_SUCCESS) {
+        SPDLOG_ERROR("Vulkan: vkCreateImage failed ({}x{}, format {})", width, height, (int)format);
+        image = VK_NULL_HANDLE;
+        return false;
+    }
 
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(mDevice, image, &req);
     VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    VK_CHECK(vkAllocateMemory(mDevice, &ai, nullptr, &memory));
-    VK_CHECK(vkBindImageMemory(mDevice, image, memory, 0));
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(mDevice, &ai, nullptr, &memory) != VK_SUCCESS ||
+        vkBindImageMemory(mDevice, image, memory, 0) != VK_SUCCESS) {
+        // Scene loads allocate hundreds of textures; continuing with a null
+        // image here used to segfault inside the driver with no log line.
+        SPDLOG_ERROR("Vulkan: image memory allocation failed ({}x{}, {} bytes)", width, height, (uint64_t)req.size);
+        vkDestroyImage(mDevice, image, nullptr);
+        if (memory != VK_NULL_HANDLE) {
+            vkFreeMemory(mDevice, memory, nullptr);
+        }
+        image = VK_NULL_HANDLE;
+        memory = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
 }
 
 VkImageView GfxRenderingAPIVK::CreateImageView(VkImage image, VkFormat format, VkImageAspectFlags aspect,
@@ -842,7 +882,7 @@ VkRenderPass GfxRenderingAPIVK::GetRenderPass(uint32_t msaaLevel, bool hasDepth)
 
     if (hasDepth) {
         VkAttachmentDescription depth = {};
-        depth.format = VK_FORMAT_D32_SFLOAT;
+        depth.format = mDepthFormat;
         depth.samples = (VkSampleCountFlagBits)msaaLevel;
         depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1134,10 +1174,10 @@ void GfxRenderingAPIVK::RebuildScreenFramebuffer() {
             vkDestroyImage(mDevice, fb.mDepthImage, nullptr);
             vkFreeMemory(mDevice, fb.mDepthMemory, nullptr);
         }
-        CreateImage(width, height, 1, VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_D32_SFLOAT,
+        CreateImage(width, height, 1, VK_SAMPLE_COUNT_1_BIT, mDepthFormat,
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, fb.mDepthImage,
                     fb.mDepthMemory);
-        fb.mDepthView = CreateImageView(fb.mDepthImage, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
+        fb.mDepthView = CreateImageView(fb.mDepthImage, mDepthFormat, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
 
         VkCommandBuffer cmd = BeginOneShot();
         TransitionToGeneral(cmd, fb.mDepthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
@@ -1270,6 +1310,25 @@ bool GfxRenderingAPIVK::VulkanInit(SDL_Window* window) {
     if (mDeviceProps.apiVersion < VK_API_VERSION_1_1) {
         SPDLOG_ERROR("Vulkan: device API version below 1.1; backend unavailable");
         return false;
+    }
+    // D32_SFLOAT depth attachment support is not mandatory; pick the first
+    // format the GPU actually supports for depth-stencil attachment use.
+    {
+        const VkFormat candidates[3] = { VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D16_UNORM };
+        mDepthFormat = VK_FORMAT_UNDEFINED;
+        for (VkFormat candidate : candidates) {
+            VkFormatProperties props = {};
+            vkGetPhysicalDeviceFormatProperties(mPhysicalDevice, candidate, &props);
+            if (props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+                mDepthFormat = candidate;
+                break;
+            }
+        }
+        if (mDepthFormat == VK_FORMAT_UNDEFINED) {
+            SPDLOG_ERROR("Vulkan: no supported depth attachment format; backend unavailable");
+            return false;
+        }
+        SPDLOG_INFO("Vulkan: depth format {}", (int)mDepthFormat);
     }
 
     // Device
@@ -1512,6 +1571,22 @@ void GfxRenderingAPIVK::CollectGarbage(FrameSlot& slot) {
         vkFreeMemory(mDevice, mem, nullptr);
     }
     slot.garbageMemory.clear();
+    for (VkFramebuffer fb : slot.garbageFramebuffers) {
+        vkDestroyFramebuffer(mDevice, fb, nullptr);
+    }
+    slot.garbageFramebuffers.clear();
+    for (VkPipeline pipeline : slot.garbagePipelines) {
+        vkDestroyPipeline(mDevice, pipeline, nullptr);
+    }
+    slot.garbagePipelines.clear();
+    for (VkShaderModule module : slot.garbageShaderModules) {
+        vkDestroyShaderModule(mDevice, module, nullptr);
+    }
+    slot.garbageShaderModules.clear();
+    for (VkDescriptorSet set : slot.garbageImGuiSets) {
+        ImGui_ImplVulkan_RemoveTexture(set);
+    }
+    slot.garbageImGuiSets.clear();
 }
 
 void GfxRenderingAPIVK::WriteSet0(FrameSlot& slot) {
@@ -1644,6 +1719,7 @@ void GfxRenderingAPIVK::NewFrame() {
     if (!mDeviceReady) {
         return;
     }
+    mFrameCounter++;
     FrameSlot& slot = mFrames[mFrameSlot];
 
     if (slot.fenceInFlight) {
@@ -1916,12 +1992,22 @@ ShaderProgram* GfxRenderingAPIVK::LookupShader(uint64_t shaderId0, uint64_t shad
         return nullptr;
     }
     if (it->second.markedForDeletion) {
-        vkDeviceWaitIdle(mDevice);
+        // Pipelines/modules may already be recorded into this frame's (or an
+        // in-flight frame's) command buffers; vkDeviceWaitIdle only covers
+        // submitted work. Defer destruction to the current slot's garbage,
+        // freed after that slot's fence signals.
+        FrameSlot& slot = mFrames[mFrameSlot];
         for (auto& [key, pipeline] : it->second.pipelines) {
-            vkDestroyPipeline(mDevice, pipeline, nullptr);
+            if (pipeline != VK_NULL_HANDLE) {
+                slot.garbagePipelines.push_back(pipeline);
+            }
         }
-        vkDestroyShaderModule(mDevice, it->second.vs, nullptr);
-        vkDestroyShaderModule(mDevice, it->second.fs, nullptr);
+        if (it->second.vs != VK_NULL_HANDLE) {
+            slot.garbageShaderModules.push_back(it->second.vs);
+        }
+        if (it->second.fs != VK_NULL_HANDLE) {
+            slot.garbageShaderModules.push_back(it->second.fs);
+        }
         mShaderProgramPool.erase(it);
         return nullptr;
     }
@@ -1945,7 +2031,13 @@ void GfxRenderingAPIVK::DestroyTextureData(TextureDataVK& tex, bool deferred) {
         return;
     }
     if (tex.imguiSet != VK_NULL_HANDLE) {
-        ImGui_ImplVulkan_RemoveTexture(tex.imguiSet);
+        // RemoveTexture frees the descriptor set immediately; defer it with
+        // the image so in-flight ImGui draws never reference a freed set.
+        if (deferred) {
+            mFrames[mFrameSlot].garbageImGuiSets.push_back(tex.imguiSet);
+        } else {
+            ImGui_ImplVulkan_RemoveTexture(tex.imguiSet);
+        }
         tex.imguiSet = VK_NULL_HANDLE;
     }
     if (tex.view != VK_NULL_HANDLE) {
@@ -1971,11 +2063,15 @@ void GfxRenderingAPIVK::DeleteTexture(uint32_t texId) {
 }
 
 void GfxRenderingAPIVK::SelectTexture(int tile, uint32_t textureId) {
+    if (tile < 0 || tile >= SHADER_MAX_TEXTURES) {
+        return;
+    }
     mCurrentTile = tile;
     mCurrentTextureIds[tile] = textureId;
 }
 
 void GfxRenderingAPIVK::UploadTexture(const uint8_t* rgba32Buf, uint32_t width, uint32_t height) {
+    mLastUploadSizeBytes = 0;
     if (width == 0 || height == 0 || !mDeviceReady) {
         return;
     }
@@ -1992,16 +2088,33 @@ void GfxRenderingAPIVK::UploadTexture(const uint8_t* rgba32Buf, uint32_t width, 
     bool oneShot = !mFrameActive;
     VkCommandBuffer cmd;
     if (oneShot) {
+        // The slot's staging buffer/pool may still be read by an in-flight
+        // frame; wait its fence before overwriting staging memory.
+        FrameSlot& waitSlot = mFrames[mFrameSlot];
+        if (waitSlot.fenceInFlight) {
+            vkWaitForFences(mDevice, 1, &waitSlot.fence, VK_TRUE, UINT64_MAX);
+        }
         cmd = BeginOneShot();
     } else {
         EnsureUploadCmd();
         cmd = mUploadCmd;
     }
 
-    if (tex.image == VK_NULL_HANDLE || tex.width != width || tex.height != height) {
+    // Version the texture when it was bound recently: overwriting the same
+    // image races sampling in frames still in flight (no cross-submit
+    // dependency covers it), which corrupts textures on tile-based GPUs.
+    bool recentlyBound = tex.image != VK_NULL_HANDLE && mFrameCounter <= tex.lastBoundFrame + VK_FRAMES_IN_FLIGHT;
+    if (tex.image == VK_NULL_HANDLE || tex.width != width || tex.height != height || recentlyBound) {
         DestroyTextureData(tex, true);
-        CreateImage(width, height, 1, VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R8G8B8A8_UNORM,
-                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, tex.image, tex.memory);
+        if (!CreateImage(width, height, 1, VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R8G8B8A8_UNORM,
+                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, tex.image, tex.memory)) {
+            tex.width = 0;
+            tex.height = 0;
+            if (oneShot) {
+                EndOneShot(cmd);
+            }
+            return;
+        }
         tex.view = CreateImageView(tex.image, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 1);
         tex.width = width;
         tex.height = height;
@@ -2042,6 +2155,7 @@ void GfxRenderingAPIVK::UploadTexture(const uint8_t* rgba32Buf, uint32_t width, 
     } else {
         mStagingOffset += (dataSize + 255) & ~255ull;
     }
+    mLastUploadSizeBytes = (uint32_t)dataSize;
 }
 
 void GfxRenderingAPIVK::SetSamplerParameters(int tile, bool linear_filter, uint32_t cms, uint32_t cmt) {
@@ -2221,6 +2335,7 @@ VkPipeline GfxRenderingAPIVK::GetPipelineForState(ShaderProgramVK* prg, Framebuf
     if (res != VK_SUCCESS) {
         SPDLOG_ERROR("Vulkan: pipeline creation failed ({}) for shader {:x}/{:x}", (int)res, prg->shader_id0,
                      prg->shader_id1);
+        return VK_NULL_HANDLE; // do not cache the failure forever
     }
     prg->pipelines[key] = pipeline;
     return pipeline;
@@ -2350,6 +2465,9 @@ void GfxRenderingAPIVK::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_
         bool used = mShaderProgram->usedTextures[i];
         views[i] = used && tex.view != VK_NULL_HANDLE ? tex.view : mDummyTexture.view;
         samplers[i] = used && tex.sampler != VK_NULL_HANDLE ? tex.sampler : mDummyTexture.sampler;
+        if (used && mCurrentTextureIds[i] < mTextures.size()) {
+            mTextures[mCurrentTextureIds[i]].lastBoundFrame = mFrameCounter;
+        }
         if (views[i] != fb.mLastBoundViews[i] || samplers[i] != fb.mLastBoundSamplers[i]) {
             texChanged = true;
         }
@@ -2360,7 +2478,13 @@ void GfxRenderingAPIVK::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_
         dsa.descriptorSetCount = 1;
         dsa.pSetLayouts = &mSet1Layout;
         VkDescriptorSet set1 = VK_NULL_HANDLE;
-        if (vkAllocateDescriptorSets(mDevice, &dsa, &set1) == VK_SUCCESS) {
+        if (vkAllocateDescriptorSets(mDevice, &dsa, &set1) != VK_SUCCESS) {
+            static uint64_t sLastLog = 0;
+            if (SDL_GetTicks64() - sLastLog > 1000) {
+                sLastLog = SDL_GetTicks64();
+                SPDLOG_ERROR("Vulkan: descriptor set allocation failed (pool exhausted?)");
+            }
+        } else {
             VkDescriptorImageInfo imageInfos[SHADER_MAX_TEXTURES];
             VkWriteDescriptorSet writes[SHADER_MAX_TEXTURES] = {};
             for (uint32_t i = 0; i < SHADER_MAX_TEXTURES; i++) {
@@ -2504,7 +2628,7 @@ void GfxRenderingAPIVK::RestartPass(FramebufferVK& fb) {
 }
 
 void GfxRenderingAPIVK::StartDrawToFramebuffer(int fbId, float noiseScale) {
-    if (fbId >= (int)mFramebuffers.size()) {
+    if (fbId < 0 || fbId >= (int)mFramebuffers.size()) {
         return;
     }
     FramebufferVK& fb = mFramebuffers[fbId];
@@ -2601,7 +2725,7 @@ void GfxRenderingAPIVK::UpdateFramebufferParameters(int fbId, uint32_t width, ui
         // The swapchain tracks the drawable size in NewFrame
         return;
     }
-    if (fbId >= (int)mFramebuffers.size() || !mDeviceReady) {
+    if (fbId < 0 || fbId >= (int)mFramebuffers.size() || !mDeviceReady) {
         return;
     }
 
@@ -2611,7 +2735,11 @@ void GfxRenderingAPIVK::UpdateFramebufferParameters(int fbId, uint32_t width, ui
     width = std::max(width, 1u);
     height = std::max(height, 1u);
     msaaLevel = std::max(msaaLevel, 1u);
-    while (msaaLevel > 1 && (mDeviceProps.limits.framebufferColorSampleCounts & msaaLevel) == 0) {
+    // Sample counts must be a power of two supported for both color and depth.
+    while (msaaLevel > 1 &&
+           ((msaaLevel & (msaaLevel - 1)) != 0 ||
+            (mDeviceProps.limits.framebufferColorSampleCounts & msaaLevel) == 0 ||
+            (has_depth_buffer && (mDeviceProps.limits.framebufferDepthSampleCounts & msaaLevel) == 0))) {
         msaaLevel--;
     }
 
@@ -2621,10 +2749,27 @@ void GfxRenderingAPIVK::UpdateFramebufferParameters(int fbId, uint32_t width, ui
         return;
     }
 
-    vkDeviceWaitIdle(mDevice);
+    // Recorded-but-unsubmitted command buffers may still reference the old
+    // attachments/views; vkDeviceWaitIdle only covers submitted work. Defer
+    // every destroy to the current slot's garbage (freed after its fence)
+    // and reset this framebuffer's recording state.
+    if (fb.mPassActive) {
+        EndPass(fb);
+    }
+    fb.mPassActive = false;
+    fb.mHasEnded = false;
+    fb.mLastPipeline = VK_NULL_HANDLE;
+    fb.mLastShaderProgram = nullptr;
+    for (uint32_t i = 0; i < 2; i++) {
+        fb.mLastSet0Offsets[i] = UINT32_MAX;
+    }
+    for (int i = 0; i < SHADER_MAX_TEXTURES; i++) {
+        fb.mLastBoundViews[i] = nullptr;
+        fb.mLastBoundSamplers[i] = nullptr;
+    }
 
     // Color texture (sampled + render target + blit source/destination)
-    DestroyTextureData(tex, false);
+    DestroyTextureData(tex, true);
     CreateImage(width, height, 1, VK_SAMPLE_COUNT_1_BIT, mSwapchainFormat,
                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -2638,9 +2783,9 @@ void GfxRenderingAPIVK::UpdateFramebufferParameters(int fbId, uint32_t width, ui
 
     auto destroyTarget = [&](VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
         if (view != VK_NULL_HANDLE) {
-            vkDestroyImageView(mDevice, view, nullptr);
-            vkDestroyImage(mDevice, img, nullptr);
-            vkFreeMemory(mDevice, mem, nullptr);
+            FrameSlot& slot = mFrames[mFrameSlot];
+            slot.garbageViews.push_back(view);
+            slot.garbageImages.push_back({ img, mem });
             view = VK_NULL_HANDLE;
             img = VK_NULL_HANDLE;
             mem = VK_NULL_HANDLE;
@@ -2651,10 +2796,10 @@ void GfxRenderingAPIVK::UpdateFramebufferParameters(int fbId, uint32_t width, ui
     destroyTarget(fb.mMsaaDepthImage, fb.mMsaaDepthMemory, fb.mMsaaDepthView);
 
     if (has_depth_buffer) {
-        CreateImage(width, height, 1, VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_D32_SFLOAT,
+        CreateImage(width, height, 1, VK_SAMPLE_COUNT_1_BIT, mDepthFormat,
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, fb.mDepthImage,
                     fb.mDepthMemory);
-        fb.mDepthView = CreateImageView(fb.mDepthImage, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
+        fb.mDepthView = CreateImageView(fb.mDepthImage, mDepthFormat, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
         TransitionToGeneral(cmd, fb.mDepthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
     }
 
@@ -2665,9 +2810,9 @@ void GfxRenderingAPIVK::UpdateFramebufferParameters(int fbId, uint32_t width, ui
         fb.mMsaaView = CreateImageView(fb.mMsaaImage, mSwapchainFormat, VK_IMAGE_ASPECT_COLOR_BIT, 1);
         TransitionToGeneral(cmd, fb.mMsaaImage, VK_IMAGE_ASPECT_COLOR_BIT, 1);
         if (has_depth_buffer) {
-            CreateImage(width, height, 1, (VkSampleCountFlagBits)msaaLevel, VK_FORMAT_D32_SFLOAT,
+            CreateImage(width, height, 1, (VkSampleCountFlagBits)msaaLevel, mDepthFormat,
                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, fb.mMsaaDepthImage, fb.mMsaaDepthMemory);
-            fb.mMsaaDepthView = CreateImageView(fb.mMsaaDepthImage, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
+            fb.mMsaaDepthView = CreateImageView(fb.mMsaaDepthImage, mDepthFormat, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
             TransitionToGeneral(cmd, fb.mMsaaDepthImage, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
         }
     }
@@ -2680,7 +2825,7 @@ void GfxRenderingAPIVK::UpdateFramebufferParameters(int fbId, uint32_t width, ui
     fb.mRenderTarget = render_target;
 
     if (fb.mFramebuffer != VK_NULL_HANDLE) {
-        vkDestroyFramebuffer(mDevice, fb.mFramebuffer, nullptr);
+        mFrames[mFrameSlot].garbageFramebuffers.push_back(fb.mFramebuffer);
         fb.mFramebuffer = VK_NULL_HANDLE;
     }
 
@@ -2714,7 +2859,7 @@ void GfxRenderingAPIVK::UpdateFramebufferParameters(int fbId, uint32_t width, ui
 
 void GfxRenderingAPIVK::CopyFramebuffer(int fbDstId, int fbSrcId, int srcX0, int srcY0, int srcX1, int srcY1,
                                         int dstX0, int dstY0, int dstX1, int dstY1) {
-    if (fbSrcId >= (int)mFramebuffers.size() || fbDstId >= (int)mFramebuffers.size() || !mFrameActive) {
+    if (fbSrcId < 0 || fbDstId < 0 || fbSrcId >= (int)mFramebuffers.size() || fbDstId >= (int)mFramebuffers.size() || !mFrameActive) {
         return;
     }
     FramebufferVK& src = mFramebuffers[fbSrcId];
@@ -2745,7 +2890,7 @@ void GfxRenderingAPIVK::CopyFramebuffer(int fbDstId, int fbSrcId, int srcX0, int
 }
 
 void GfxRenderingAPIVK::ResolveMSAAColorBuffer(int fbIdTarget, int fbIdSrc) {
-    if (fbIdSrc >= (int)mFramebuffers.size() || fbIdTarget >= (int)mFramebuffers.size() || !mFrameActive) {
+    if (fbIdSrc < 0 || fbIdTarget < 0 || fbIdSrc >= (int)mFramebuffers.size() || fbIdTarget >= (int)mFramebuffers.size() || !mFrameActive) {
         return;
     }
     FramebufferVK& src = mFramebuffers[fbIdSrc];
@@ -2820,7 +2965,7 @@ void GfxRenderingAPIVK::SubmitFramebufferAndWait(int fbId) {
 }
 
 void GfxRenderingAPIVK::ReadFramebufferToCPU(int fbId, uint32_t width, uint32_t height, uint16_t* rgba16Buf) {
-    if (fbId >= (int)mFramebuffers.size() || !mFrameActive) {
+    if (fbId < 0 || fbId >= (int)mFramebuffers.size() || !mFrameActive) {
         return;
     }
     FramebufferVK& fb = mFramebuffers[fbId];
@@ -2889,7 +3034,9 @@ GfxRenderingAPIVK::GetPixelDepth(int fbId, const std::set<std::pair<float, float
     // Callers (Interpreter::GetPixelDepth) look up every requested coordinate in the
     // result, so never return a partial map: answer 0 (nearest) when no depth
     // readback is possible, e.g. outside a frame (game logic runs before StartFrame).
-    if (fbId < 0 || fbId >= (int)mFramebuffers.size() || !mFrameActive ||
+    // fb 0 must never be early-submitted: its command buffer waits on the
+    // acquire semaphore, which only EndFrame's submit consumes.
+    if (fbId <= 0 || fbId >= (int)mFramebuffers.size() || !mFrameActive ||
         mFramebuffers[fbId].mDepthImage == VK_NULL_HANDLE || mFramebuffers[fbId].mCommandBuffer == VK_NULL_HANDLE) {
         for (const auto& coord : coordinates) {
             res.emplace(coord, 0);
@@ -3038,6 +3185,11 @@ void GfxRenderingAPIVK::EndFrame() {
         SPDLOG_ERROR("Vulkan: vkQueueSubmit failed ({}); skipping present", (int)submit);
         mImageAcquired = false;
         mSwapchainNeedsRecreate = true;
+        // The acquire semaphore's state is now undefined; recreate it so the
+        // next acquire does not reuse a possibly-signaled semaphore.
+        vkDestroySemaphore(mDevice, slot.imageAvailable, nullptr);
+        VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        VK_CHECK(vkCreateSemaphore(mDevice, &sci, nullptr, &slot.imageAvailable));
         for (auto& fb : mFramebuffers) {
             fb.mCommandBuffer = VK_NULL_HANDLE;
             fb.mPassActive = false;

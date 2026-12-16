@@ -51,9 +51,10 @@ struct FramebufferOGL {
 };
 
 struct TextureInfo {
-    uint16_t width;
-    uint16_t height;
-    uint16_t filtering;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    uint16_t filtering = 0;
+    bool has_mipmaps = false;
 };
 
 class GfxRenderingAPIOGL final : public GfxRenderingAPI {
@@ -71,6 +72,9 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     uint32_t NewTexture() override;
     void SelectTexture(int tile, uint32_t textureId) override;
     void UploadTexture(const uint8_t* rgba32Buf, uint32_t width, uint32_t height) override;
+    uint32_t GetLastUploadSizeBytes() override {
+        return mLastUploadSizeBytes;
+    }
     void SetSamplerParameters(int sampler, bool linear_filter, uint32_t cms, uint32_t cmt) override;
     void SetDepthTestAndMask(bool depth_test, bool z_upd) override;
     void SetCurrentPrimDepth(float depth) override;
@@ -133,6 +137,7 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     size_t mCurrentFrameBuffer = 0;
     float mCurrentNoiseScale = 0.0f;
     FilteringMode mCurrentFilterMode = FILTER_THREE_POINT;
+    uint32_t mLastUploadSizeBytes = 0;
 
     GLint mMaxMsaaLevel = 1;
     GLuint mPixelDepthRb = 0;

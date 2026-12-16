@@ -15,6 +15,14 @@ SDLAxisDirectionToButtonMapping::SDLAxisDirectionToButtonMapping(uint8_t portInd
 }
 
 void SDLAxisDirectionToButtonMapping::UpdatePad(CONTROLLERBUTTONS_T& padButtons) {
+    if (Context::GetRawInstance()->GetControlDeck()->GamepadGameInputBlocked()) return;
+    for (const auto& [instanceId, gamepad] : Context::GetRawInstance()->GetControlDeck()
+             ->GetConnectedPhysicalDeviceManager()->GetConnectedSDLGamepadsForPort(mPortIndex)) {
+        UpdatePadForDevice(padButtons, gamepad);
+    }
+}
+
+void SDLAxisDirectionToButtonMapping::UpdatePadForDevice(CONTROLLERBUTTONS_T& padButtons, SDL_GameController* gamepad) {
     if (Context::GetRawInstance()->GetControlDeck()->GamepadGameInputBlocked()) {
         return;
     }
@@ -32,17 +40,12 @@ void SDLAxisDirectionToButtonMapping::UpdatePad(CONTROLLERBUTTONS_T& padButtons)
                                       ->GetTriggerAxisThresholdPercentage();
     }
 
-    for (const auto& [instanceId, gamepad] : Context::GetRawInstance()
-                                                 ->GetControlDeck()
-                                                 ->GetConnectedPhysicalDeviceManager()
-                                                 ->GetConnectedSDLGamepadsForPort(mPortIndex)) {
-        const auto axisValue = SDL_GameControllerGetAxis(gamepad, mControllerAxis);
+    const auto axisValue = SDL_GameControllerGetAxis(gamepad, mControllerAxis);
 
-        auto axisMinValue = SDL_JOYSTICK_AXIS_MAX * (axisThresholdPercentage / 100.0f);
-        if ((mAxisDirection == POSITIVE && axisValue > axisMinValue) ||
-            (mAxisDirection == NEGATIVE && axisValue < -axisMinValue)) {
-            padButtons |= mBitmask;
-        }
+    auto axisMinValue = SDL_JOYSTICK_AXIS_MAX * (axisThresholdPercentage / 100.0f);
+    if ((mAxisDirection == POSITIVE && axisValue > axisMinValue) ||
+        (mAxisDirection == NEGATIVE && axisValue < -axisMinValue)) {
+        padButtons |= mBitmask;
     }
 }
 

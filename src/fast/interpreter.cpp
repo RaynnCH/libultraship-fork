@@ -498,6 +498,7 @@ void Interpreter::TextureCacheClear() {
     }
     mTextureCache.map.clear();
     mTextureCache.lru.clear();
+    mTextureCache.total_uploaded_bytes = 0;
     mResolvedResourceCache.clear();
     // Pre-allocate buckets so the map never rehashes during normal operation.
     // Rehashing invalidates all iterators, including those stored in LRU entries.
@@ -525,6 +526,7 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
     if (mTextureCache.map.size() >= TEXTURE_CACHE_MAX_SIZE) {
         // Remove the texture that was least recently used
         it = mTextureCache.lru.front().it;
+        mTextureCache.total_uploaded_bytes -= it->second.uploaded_bytes;
         mTextureCache.free_texture_ids.push_back(it->second.texture_id);
         for (int j = 0; j < SHADER_MAX_TEXTURES; j++) {
             if (mRenderingState.mTextures[j] == &*it)
@@ -573,6 +575,7 @@ void Interpreter::TextureCacheDelete(const uint8_t* origAddr) {
                         mRenderingState.mTextures[j] = nullptr;
                 }
                 mTextureCache.lru.erase(it->second.lru_location);
+                mTextureCache.total_uploaded_bytes -= it->second.uploaded_bytes;
                 mTextureCache.free_texture_ids.push_back(it->second.texture_id);
                 mTextureCache.map.erase(it->first);
                 again = true;
@@ -582,6 +585,59 @@ void Interpreter::TextureCacheDelete(const uint8_t* origAddr) {
         if (!again) {
             break;
         }
+    }
+}
+
+// The count cap above bounds vanilla textures well, but says nothing about
+// bytes: 1024 HD mod textures can mean gigabytes of GPU memory and the memory
+// pressure stalls that come with it. Track uploaded bytes and, over the
+// configured budget, release least-recently-used textures for real (DeleteTexture,
+// not the free-id list, whose storage stays allocated). Textures bound to a
+// shader slot right now are never evicted. Budget 0 disables the byte cap.
+// Keep the CVar name in sync with SohMenuSettings (CVAR_SETTING).
+void Interpreter::TextureCacheRecordUpload(int i) {
+    TextureCacheNode* node = mRenderingState.mTextures[i];
+    if (node == nullptr) {
+        return;
+    }
+    const uint32_t uploadedBytes = mRapi->GetLastUploadSizeBytes();
+    if (uploadedBytes == 0) {
+        return;
+    }
+    mTextureCache.total_uploaded_bytes -= node->second.uploaded_bytes;
+    node->second.uploaded_bytes = uploadedBytes;
+    mTextureCache.total_uploaded_bytes += uploadedBytes;
+
+    const int32_t budgetMb =
+        Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger("gSettings.TextureCacheBudgetMB", 192);
+    if (budgetMb <= 0) {
+        return;
+    }
+    const uint64_t budgetBytes = static_cast<uint64_t>(budgetMb) * 1024 * 1024;
+
+    while (mTextureCache.total_uploaded_bytes > budgetBytes) {
+        auto victim = mTextureCache.lru.end();
+        for (auto it = mTextureCache.lru.begin(); it != mTextureCache.lru.end(); ++it) {
+            bool bound = false;
+            for (int j = 0; j < SHADER_MAX_TEXTURES; j++) {
+                if (mRenderingState.mTextures[j] == &*it->it) {
+                    bound = true;
+                    break;
+                }
+            }
+            if (!bound) {
+                victim = it;
+                break;
+            }
+        }
+        if (victim == mTextureCache.lru.end()) {
+            break;
+        }
+        TextureCacheMap::iterator entry = victim->it;
+        mTextureCache.total_uploaded_bytes -= entry->second.uploaded_bytes;
+        mRapi->DeleteTexture(entry->second.texture_id);
+        mTextureCache.map.erase(entry);
+        mTextureCache.lru.erase(victim);
     }
 }
 
@@ -1342,12 +1398,14 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
 
     if ((texFlags & TEX_FLAG_LOAD_AS_IMG) != 0) {
         ImportTextureImg(tile, importReplacement);
+        TextureCacheRecordUpload(i);
         return;
     }
 
     // if load as raw is set then we load_raw();
     if ((texFlags & TEX_FLAG_LOAD_AS_RAW) != 0) {
         ImportTextureRaw(tile, importReplacement);
+        TextureCacheRecordUpload(i);
         return;
     }
 
@@ -1406,6 +1464,8 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
             SPDLOG_ERROR("Invalid texture format. Fmt = {}", fmt);
             break;
     }
+
+    TextureCacheRecordUpload(i);
 }
 
 void Interpreter::ImportTextureMask(int i, int tile) {
@@ -1467,6 +1527,7 @@ void Interpreter::ImportTextureMask(int i, int tile) {
     }
 
     mRapi->UploadTexture(mTexUploadBuffer, width, height);
+    TextureCacheRecordUpload(i);
 }
 
 void Interpreter::NormalizeVector(float v[3]) {

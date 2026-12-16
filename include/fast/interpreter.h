@@ -202,6 +202,7 @@ struct TextureCacheValue {
     uint32_t texture_id;
     uint8_t cms, cmt;
     bool linear_filter;
+    uint32_t uploaded_bytes = 0;
 
     std::list<struct TextureCacheMapIter>::iterator lru_location;
 };
@@ -338,6 +339,7 @@ struct GfxTextureCache {
     TextureCacheMap map;
     std::list<TextureCacheMapIter> lru;
     std::vector<uint32_t> free_texture_ids;
+    uint64_t total_uploaded_bytes = 0;
 };
 
 struct ColorCombiner {
@@ -423,6 +425,7 @@ class Interpreter {
     std::shared_ptr<Ship::IResource> ResolveResourceCached(const char* path);
     bool TextureCacheLookup(int i, const TextureCacheKey& key);
     void TextureCacheDelete(const uint8_t* origAddr);
+    void TextureCacheRecordUpload(int i);
     void ImportTextureRgba16(int tile, bool importReplacement);
     void ImportTextureRgba32(int tile, bool importReplacement);
     void ImportTextureIA4(int tile, bool importReplacement);

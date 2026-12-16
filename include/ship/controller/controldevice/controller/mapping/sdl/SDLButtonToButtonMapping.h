@@ -25,6 +25,9 @@ class SDLButtonToButtonMapping final : public SDLButtonToAnyMapping, public Cont
      */
     void UpdatePad(CONTROLLERBUTTONS_T& padButtons) override;
 
+    // Evaluate this mapping for one controller when other devices use a HUD preset.
+    void UpdatePadForDevice(CONTROLLERBUTTONS_T& padButtons, SDL_GameController* gamepad);
+
     /** @brief Returns the mapping type identifier. */
     int8_t GetMappingType() override;
 

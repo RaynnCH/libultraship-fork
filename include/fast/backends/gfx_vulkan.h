@@ -30,6 +30,7 @@
 #include <vector>
 #include <string>
 #include <map>
+#include <cstddef>
 
 struct SDL_Window;
 struct ImDrawData;
@@ -64,11 +65,22 @@ struct VulkanFrameUniforms {
 // texture_filtering[2]; only .x/.y of each ivec4 are used.
 struct VulkanDrawUniforms {
     float primDepth;
-    float pad[3];
+    // std140: the shader's `vec3 pad0` after prim_depth is 16-byte aligned,
+    // so texture_width starts at offset 32, not 16. Seven floats of padding
+    // reproduce that layout exactly; pad[3] shifted every ivec4 by one slot
+    // (texture_height read as filtering, filtering read out of range), which
+    // made texSize.y == 0 and smeared textured geometry into vertical stripes.
+    float pad[7];
     int32_t textureWidth[4];
     int32_t textureHeight[4];
     int32_t textureFiltering[4];
 };
+
+static_assert(sizeof(VulkanDrawUniforms) == 80, "DrawUniforms std140 size");
+static_assert(offsetof(VulkanDrawUniforms, textureWidth) == 32, "DrawUniforms texture_width offset");
+static_assert(offsetof(VulkanDrawUniforms, textureHeight) == 48, "DrawUniforms texture_height offset");
+static_assert(offsetof(VulkanDrawUniforms, textureFiltering) == 64, "DrawUniforms texture_filtering offset");
+static_assert(sizeof(VulkanFrameUniforms) == 16, "FrameUniforms std140 size");
 
 struct ShaderProgramVK {
     uint64_t shader_id0;
@@ -102,6 +114,7 @@ struct TextureDataVK {
     uint32_t filtering = 0;
     bool linear_filtering = false;
     bool isSwapchainAlias = false; // fb 0: view belongs to the swapchain
+    uint64_t lastBoundFrame = 0;   // frame counter when last bound in a draw
 };
 
 struct FramebufferVK {
@@ -158,6 +171,9 @@ class GfxRenderingAPIVK final : public GfxRenderingAPI {
     uint32_t NewTexture() override;
     void SelectTexture(int tile, uint32_t textureId) override;
     void UploadTexture(const uint8_t* rgba32Buf, uint32_t width, uint32_t height) override;
+    uint32_t GetLastUploadSizeBytes() override {
+        return mLastUploadSizeBytes;
+    }
     void SetSamplerParameters(int sampler, bool linear_filter, uint32_t cms, uint32_t cmt) override;
     void SetDepthTestAndMask(bool depth_test, bool z_upd) override;
     void SetCurrentPrimDepth(float depth) override;
@@ -240,14 +256,18 @@ class GfxRenderingAPIVK final : public GfxRenderingAPI {
         std::vector<VkImageView> garbageViews;
         std::vector<VkBuffer> garbageBuffers;
         std::vector<VkDeviceMemory> garbageMemory;
+        std::vector<VkFramebuffer> garbageFramebuffers;
+        std::vector<VkPipeline> garbagePipelines;
+        std::vector<VkShaderModule> garbageShaderModules;
+        std::vector<VkDescriptorSet> garbageImGuiSets;
         // command buffers allocated from commandPool this frame; freed once its fence signals
         std::vector<VkCommandBuffer> commandBuffers;
     };
 
     uint32_t FindMemoryType(uint32_t typeBits, VkMemoryPropertyFlags props);
-    void CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, VkBuffer& buffer,
+    bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, VkBuffer& buffer,
                       VkDeviceMemory& memory, uint8_t** mapped);
-    void CreateImage(uint32_t width, uint32_t height, uint32_t mips, VkSampleCountFlagBits samples, VkFormat format,
+    bool CreateImage(uint32_t width, uint32_t height, uint32_t mips, VkSampleCountFlagBits samples, VkFormat format,
                      VkImageUsageFlags usage, VkImage& image, VkDeviceMemory& memory);
     VkImageView CreateImageView(VkImage image, VkFormat format, VkImageAspectFlags aspect, uint32_t mips);
     void TransitionToGeneral(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect, uint32_t mips);
@@ -291,6 +311,9 @@ class GfxRenderingAPIVK final : public GfxRenderingAPI {
 
     VkSwapchainKHR mSwapchain = VK_NULL_HANDLE;
     VkFormat mSwapchainFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    VkFormat mDepthFormat = VK_FORMAT_D32_SFLOAT; // chosen by format-feature query at init
+    uint64_t mFrameCounter = 0;
+    uint32_t mLastUploadSizeBytes = 0;
     VkExtent2D mSwapchainExtent = {};
     VkExtent2D mSwapchainDrawableExtent = {}; // drawable size it was built for
     VkSurfaceTransformFlagBitsKHR mSwapchainPreTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;

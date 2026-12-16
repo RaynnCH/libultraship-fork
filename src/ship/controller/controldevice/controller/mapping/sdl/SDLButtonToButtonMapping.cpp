@@ -14,18 +14,21 @@ SDLButtonToButtonMapping::SDLButtonToButtonMapping(uint8_t portIndex, CONTROLLER
 }
 
 void SDLButtonToButtonMapping::UpdatePad(CONTROLLERBUTTONS_T& padButtons) {
+    if (Context::GetRawInstance()->GetControlDeck()->GamepadGameInputBlocked()) return;
+    for (const auto& [instanceId, gamepad] : Context::GetRawInstance()->GetControlDeck()
+             ->GetConnectedPhysicalDeviceManager()->GetConnectedSDLGamepadsForPort(mPortIndex)) {
+        UpdatePadForDevice(padButtons, gamepad);
+    }
+}
+
+void SDLButtonToButtonMapping::UpdatePadForDevice(CONTROLLERBUTTONS_T& padButtons, SDL_GameController* gamepad) {
     if (Context::GetRawInstance()->GetControlDeck()->GamepadGameInputBlocked()) {
         return;
     }
 
-    for (const auto& [instanceId, gamepad] : Context::GetRawInstance()
-                                                 ->GetControlDeck()
-                                                 ->GetConnectedPhysicalDeviceManager()
-                                                 ->GetConnectedSDLGamepadsForPort(mPortIndex)) {
-        if (SDL_GameControllerGetButton(gamepad, mControllerButton)) {
-            padButtons |= mBitmask;
-            return;
-        }
+    if (SDL_GameControllerGetButton(gamepad, mControllerButton)) {
+        padButtons |= mBitmask;
+        return;
     }
 }
 
