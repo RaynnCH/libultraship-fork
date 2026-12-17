@@ -665,6 +665,7 @@ static uint32_t ClampStridedTextureHeight(const char* fmt, int tile, const uint8
                                           const RawTexMetadata* metadata, bool importReplacement,
                                           uint32_t widthBytes, uint32_t& fullBytes, uint32_t height,
                                           uint32_t sizeBytes) {
+    (void)sizeBytes;
     if (height == 0 || widthBytes == 0) {
         return 0;
     }
