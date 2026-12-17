@@ -525,20 +525,32 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
         *n = &*it;
         mTextureCache.lru.splice(mTextureCache.lru.end(), mTextureCache.lru,
                                  it->second.lru_location); // move to back
-        return true;
+        // A placeholder entry never decoded successfully; retry the decode
+        // into the same texture id instead of sampling clear forever.
+        return !it->second.placeholder;
     }
 
     if (mTextureCache.map.size() >= TEXTURE_CACHE_MAX_SIZE) {
-        // Remove the texture that was least recently used
-        it = mTextureCache.lru.front().it;
-        mTextureCache.total_uploaded_bytes -= it->second.uploaded_bytes;
-        mTextureCache.free_texture_ids.push_back(it->second.texture_id);
-        for (int j = 0; j < SHADER_MAX_TEXTURES; j++) {
-            if (mRenderingState.mTextures[j] == &*it)
-                mRenderingState.mTextures[j] = nullptr;
+        // Remove the least recently used texture that is not bound to a
+        // shader slot right now; reusing a bound id would make that slot
+        // sample the new upload. If all are bound, exceed the cap once.
+        for (auto lruIt = mTextureCache.lru.begin(); lruIt != mTextureCache.lru.end(); ++lruIt) {
+            bool bound = false;
+            for (int j = 0; j < SHADER_MAX_TEXTURES; j++) {
+                if (mRenderingState.mTextures[j] == &*lruIt->it) {
+                    bound = true;
+                    break;
+                }
+            }
+            if (!bound) {
+                it = lruIt->it;
+                mTextureCache.total_uploaded_bytes -= it->second.uploaded_bytes;
+                mTextureCache.free_texture_ids.push_back(it->second.texture_id);
+                mTextureCache.map.erase(it);
+                mTextureCache.lru.erase(lruIt);
+                break;
+            }
         }
-        mTextureCache.map.erase(it);
-        mTextureCache.lru.pop_front();
     }
 
     uint32_t texture_id;
@@ -552,6 +564,9 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
     it = mTextureCache.map.insert(std::make_pair(key, TextureCacheValue())).first;
     TextureCacheNode* node = &*it;
     node->second.texture_id = texture_id;
+    node->second.cms = 0xFF;
+    node->second.cmt = 0xFF;
+    node->second.linear_filter = true;
     node->second.lru_location = mTextureCache.lru.insert(mTextureCache.lru.end(), { it });
 
     mRapi->SelectTexture(i, texture_id);
@@ -784,6 +799,26 @@ static bool IsPyramidLike(uint32_t width, uint32_t height, uint32_t tileW, uint3
     return renderedPixels > 0 && loadedPixels > renderedPixels && loadedPixels * 8 < renderedPixels * 13; // < 1.625x
 }
 
+// Trim a decoded texture to the tile region the UVs address, mirroring the
+// RGBA/CI decoders and the UV-side tex_width/tex_height computation. Without
+// this, IA/I uploads can be wider/taller than the UV normalization, which
+// squishes the image horizontally/vertically.
+static void TrimTextureToTileRegion(uint32_t& width, uint32_t& height, uint32_t tile_w, uint32_t tile_h,
+                                    uint32_t masks, uint32_t maskt, uint8_t cms, uint8_t cmt, bool pyramidLike) {
+    if (masks != 0 && (1u << masks) >= tile_w && (1u << masks) < width) {
+        width = 1u << masks;
+    }
+    if (maskt != 0 && (1u << maskt) >= tile_h && (1u << maskt) < height) {
+        height = 1u << maskt;
+    }
+    if ((pyramidLike || (cms & G_TX_CLAMP)) && tile_w > 0 && tile_w < width) {
+        width = tile_w;
+    }
+    if ((pyramidLike || (cmt & G_TX_CLAMP)) && tile_h > 0 && tile_h < height) {
+        height = tile_h;
+    }
+}
+
 void Interpreter::ImportTextureRgba16(int tile, bool importReplacement) {
     const RawTexMetadata* metadata = &mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].raw_tex_metadata;
     const uint8_t* addr =
@@ -1011,6 +1046,20 @@ void Interpreter::ImportTextureIA8(int tile, bool importReplacement) {
         fullImageLineSizeBytes = width;
     }
 
+    {
+        uint32_t tile_w = GetTileSizeFromCoordinates(mRdp->texture_tile[tile].uls, mRdp->texture_tile[tile].lrs);
+        uint32_t tile_h = GetTileSizeFromCoordinates(mRdp->texture_tile[tile].ult, mRdp->texture_tile[tile].lrt);
+        bool pyramidLike =
+            IsPyramidLike(width, height, tile_w, tile_h, metadata->h_byte_scale, metadata->v_pixel_scale);
+        // HD uploads keep their scaled dimensions; the UV side normalizes
+        // by the unscaled tile size, so trimming here would crop them.
+        if (metadata->h_byte_scale == 1 && metadata->v_pixel_scale == 1) {
+            TrimTextureToTileRegion(width, height, tile_w, tile_h, mRdp->texture_tile[tile].masks,
+                                    mRdp->texture_tile[tile].maskt, mRdp->texture_tile[tile].cms,
+                                    mRdp->texture_tile[tile].cmt, pyramidLike);
+        }
+    }
+
     height = ClampStridedTextureHeight("ImportTextureIA8", tile, addr, metadata, importReplacement, width, fullImageLineSizeBytes, height, sizeBytes);
     if (height == 0) {
         return;
@@ -1058,6 +1107,19 @@ void Interpreter::ImportTextureIA16(int tile, bool importReplacement) {
     // A single line of pixels should not equal the entire image (height == 1 non-withstanding)
     if (full_image_line_size_bytes == size_bytes) {
         full_image_line_size_bytes = width * 2;
+    }
+
+    {
+        uint32_t tile_w = GetTileSizeFromCoordinates(mRdp->texture_tile[tile].uls, mRdp->texture_tile[tile].lrs);
+        uint32_t tile_h = GetTileSizeFromCoordinates(mRdp->texture_tile[tile].ult, mRdp->texture_tile[tile].lrt);
+        bool pyramidLike =
+            IsPyramidLike(width, height, tile_w, tile_h, metadata->h_byte_scale, metadata->v_pixel_scale);
+        if (metadata->h_byte_scale == 1 && metadata->v_pixel_scale == 1) {
+            TrimTextureToTileRegion(width, height, tile_w, tile_h, mRdp->texture_tile[tile].masks,
+                                    mRdp->texture_tile[tile].maskt, mRdp->texture_tile[tile].cms,
+                                    mRdp->texture_tile[tile].cmt, pyramidLike);
+        }
+        widthBytes = width * 2;
     }
 
     height = ClampStridedTextureHeight("ImportTextureIA16", tile, addr, metadata, importReplacement, widthBytes, full_image_line_size_bytes, height, size_bytes);
@@ -1529,6 +1591,11 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
         tmemIdex = otherTmem;
         origSizeBytes = mRdp->loaded_texture[otherTmem].orig_size_bytes;
         texFlags = mRdp->loaded_texture[otherTmem].tex_flags;
+        // The decode helpers re-read loaded_texture via the tile's tmem_index;
+        // point the tile at the fallback slot so they decode the same load
+        // this function keyed and probed, not the empty slot.
+        mRdp->texture_tile[tile].tmem_index = otherTmem;
+        metadata = &mRdp->loaded_texture[otherTmem].raw_tex_metadata;
     }
 
     // Use palette_dram_addr (the original DRAM source) instead of palettes[]
@@ -1553,6 +1620,17 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
     } else {
         key = { origAddr, {}, fmt, siz, paletteIndex, origSizeBytes };
     }
+    key.loaded_size_bytes = mRdp->loaded_texture[tmemIdex].size_bytes;
+    key.line_size_bytes = mRdp->loaded_texture[tmemIdex].line_size_bytes;
+    key.full_line_size_bytes = mRdp->loaded_texture[tmemIdex].full_image_line_size_bytes;
+    key.tile_line_size_bytes = mRdp->texture_tile[tile].line_size_bytes;
+    key.uls = mRdp->texture_tile[tile].uls;
+    key.ult = mRdp->texture_tile[tile].ult;
+    key.lrs = mRdp->texture_tile[tile].lrs;
+    key.lrt = mRdp->texture_tile[tile].lrt;
+    key.masks = mRdp->texture_tile[tile].masks;
+    key.maskt = mRdp->texture_tile[tile].maskt;
+    key.tex_flags = texFlags;
 
     if (TextureCacheLookup(i, key)) {
         return;
@@ -1566,12 +1644,18 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
     const auto uploadPlaceholder = [&]() {
         static const uint8_t kClearPixel[4] = { 0, 0, 0, 0 };
         mRapi->UploadTexture(kClearPixel, 1, 1);
+        if (mRenderingState.mTextures[i] != nullptr) {
+            mRenderingState.mTextures[i]->second.placeholder = true;
+        }
         TextureCacheRecordUpload(i);
     };
     const auto finishImport = [&]() {
         if (mRapi->TracksUploadSize() && mRapi->GetLastUploadSizeBytes() == 0) {
             uploadPlaceholder();
         } else {
+            if (mRenderingState.mTextures[i] != nullptr) {
+                mRenderingState.mTextures[i]->second.placeholder = false;
+            }
             TextureCacheRecordUpload(i);
         }
     };
@@ -1732,6 +1816,9 @@ void Interpreter::ImportTextureMask(int i, int tile) {
     }
 
     mRapi->UploadTexture(mTexUploadBuffer, width, height);
+    if (mRenderingState.mTextures[i] != nullptr) {
+        mRenderingState.mTextures[i]->second.placeholder = false;
+    }
     TextureCacheRecordUpload(i);
 }
 
@@ -2878,9 +2965,14 @@ void Interpreter::GfxDpLoadBlock(uint8_t tile, uint32_t uls, uint32_t ult, uint3
     uint32_t actual_line_bytes = size_bytes;
     const RawTexMetadata& blkMeta = mRdp->texture_to_load.raw_tex_metadata;
     bool blkHd = blkMeta.h_byte_scale != 1 || blkMeta.v_pixel_scale != 1;
-    if (mRdp->texture_to_load.width > 1 && blkHd && blkMeta.height > 0 && size_bytes % blkMeta.height == 0) {
-        // HD-upscaled textures report a sentinel SetTextureImage width, so the per-line stride
-        // derived from it is bogus. The resource's stored height is authoritative.
+    if (blkHd && blkMeta.height > 0 && size_bytes % blkMeta.height == 0) {
+        // HD-upscaled textures report a sentinel SetTextureImage width (the
+        // standard LoadTextureBlock macro sets width=1), so no per-line stride
+        // can be derived from it. The resource's stored height is
+        // authoritative. Leaving actual_line_bytes == size_bytes here made
+        // the IA8 decoder derive height from the tile line and then clamp
+        // the strided span to a single row: a 128x1 upload sampled over the
+        // label quad, i.e. vertical stripes instead of text.
         actual_line_bytes = size_bytes / blkMeta.height;
     } else if (mRdp->texture_to_load.width > 1) {
         uint32_t candidate;

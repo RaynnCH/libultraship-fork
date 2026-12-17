@@ -184,6 +184,16 @@ struct TextureCacheKey {
     uint8_t fmt, siz;
     uint8_t palette_index;
     uint32_t size_bytes;
+    // Decode geometry: the same address can be loaded with a different
+    // stride/sub-rect (or rewritten), and sampling the first upload with
+    // the second load's UVs garbles/squishes the image.
+    uint32_t loaded_size_bytes = 0;
+    uint32_t line_size_bytes = 0;
+    uint32_t full_line_size_bytes = 0;
+    uint32_t tile_line_size_bytes = 0;
+    uint16_t uls = 0, ult = 0, lrs = 0, lrt = 0;
+    uint8_t masks = 0, maskt = 0;
+    uint32_t tex_flags = 0;
 
     bool operator==(const TextureCacheKey&) const noexcept = default;
 
@@ -203,6 +213,9 @@ struct TextureCacheValue {
     uint8_t cms, cmt;
     bool linear_filter;
     uint32_t uploaded_bytes = 0;
+    // True while the entry only holds the 1x1 clear placeholder from a
+    // failed decode; such entries must be retried, not hit forever.
+    bool placeholder = false;
 
     std::list<struct TextureCacheMapIter>::iterator lru_location;
 };
