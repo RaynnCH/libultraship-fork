@@ -665,7 +665,6 @@ static uint32_t ClampStridedTextureHeight(const char* fmt, int tile, const uint8
                                           const RawTexMetadata* metadata, bool importReplacement,
                                           uint32_t widthBytes, uint32_t& fullBytes, uint32_t height,
                                           uint32_t sizeBytes) {
-    (void)sizeBytes;
     if (height == 0 || widthBytes == 0) {
         return 0;
     }
@@ -677,16 +676,29 @@ static uint32_t ClampStridedTextureHeight(const char* fmt, int tile, const uint8
         const uint8_t* base = metadata->resource->ImageData;
         uint64_t avail = metadata->resource->ImageDataSize;
         if (base == nullptr || addr < base || (uint64_t)(addr - base) >= avail) {
-            fprintf(stderr, "%s: tile %d addr outside resource allocation, skipping\n", fmt, tile);
+            SPDLOG_ERROR("{}: tile {} addr outside resource allocation, skipping", fmt, tile);
             return 0;
         }
         avail -= (uint64_t)(addr - base);
         if (span > avail) {
             uint32_t clamped = avail >= widthBytes ? (uint32_t)(1 + (avail - widthBytes) / fullBytes) : 0;
-            fprintf(stderr, "%s: tile %d stride span exceeds resource bytes, clamping height %u -> %u\n", fmt,
-                    tile, height, clamped);
+            SPDLOG_ERROR("{}: tile {} stride span {} exceeds resource bytes {}, clamping height {} -> {}", fmt,
+                         tile, span, avail, height, clamped);
             height = clamped;
         }
+    } else if (span > sizeBytes) {
+        // Raw DRAM / replacement textures have no known allocation bound, and
+        // size_bytes is only the bytes loaded into TMEM. A strided span past
+        // it cannot be proven in-bounds (stale TMEM slot, ImageRectangle
+        // leaving a stale addr, or inconsistent tile geometry), and reading
+        // it is the title-screen IA16 SIGSEGV. Clamp to the loaded bytes so
+        // the decode stays inside what was actually loaded; the log line
+        // identifies the offending tile geometry on device.
+        uint32_t clamped = sizeBytes >= widthBytes ? (uint32_t)(1 + (sizeBytes - widthBytes) / fullBytes) : 0;
+        SPDLOG_ERROR("{}: tile {} unbounded stride span {} exceeds loaded bytes {} "
+                     "(widthBytes={} fullBytes={} replacement={}), clamping height {} -> {}",
+                     fmt, tile, span, sizeBytes, widthBytes, fullBytes, importReplacement, height, clamped);
+        height = clamped;
     }
     return height;
 }
@@ -1181,6 +1193,12 @@ void Interpreter::ImportTextureCi4(int tile, bool importReplacement) {
 
     if (fullImageLineSizeBytes == sizeBytes) {
         fullImageLineSizeBytes = resultLineSizeBytes;
+    }
+
+    height = ClampStridedTextureHeight("ImportTextureCi4", tile, addr, metadata, importReplacement,
+                                       resultLineSizeBytes, fullImageLineSizeBytes, height, sizeBytes);
+    if (height == 0) {
+        return;
     }
 
     uint32_t i = 0;
@@ -2835,6 +2853,11 @@ void Interpreter::GfxDpLoadTile(uint8_t tile, uint32_t uls, uint32_t ult, uint32
             break;
     }
 
+    if (lrs < uls || lrt < ult || mRdp->texture_to_load.addr == nullptr) {
+        SPDLOG_ERROR("GfxDpLoadTile: invalid tile rect uls={} ult={} lrs={} lrt={} addr={}", uls, ult, lrs, lrt,
+                     static_cast<const void*>(mRdp->texture_to_load.addr));
+        return;
+    }
     uint32_t offset_x = uls >> G_TEXTURE_IMAGE_FRAC;
     uint32_t offset_y = ult >> G_TEXTURE_IMAGE_FRAC;
     uint32_t tile_width = ((lrs - uls) >> G_TEXTURE_IMAGE_FRAC) + 1;
@@ -3162,8 +3185,12 @@ void Interpreter::GfxDpImageRectangle(int32_t tile, int32_t w, int32_t h, int32_
 
     auto& loadtex = mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index];
     loadtex.raw_tex_metadata = {};
+    // The image rectangle reads the current texture image; leaving the
+    // previous load's addr here paired new dimensions with a stale (possibly
+    // smaller or freed) allocation and no resource bound.
+    loadtex.addr = mRdp->texture_to_load.addr;
     loadtex.full_image_line_size_bytes = loadtex.line_size_bytes = mRdp->texture_tile[tile].line_size_bytes;
-    loadtex.size_bytes = loadtex.orig_size_bytes = loadtex.line_size_bytes * h;
+    loadtex.size_bytes = loadtex.orig_size_bytes = loadtex.line_size_bytes * (h > 0 ? h : 0);
 
     uint8_t saved_tile = mRdp->first_tile_index;
     if (saved_tile != tile) {
