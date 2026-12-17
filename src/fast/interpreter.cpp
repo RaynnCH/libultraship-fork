@@ -676,15 +676,14 @@ static uint32_t ClampStridedTextureHeight(const char* fmt, int tile, const uint8
         const uint8_t* base = metadata->resource->ImageData;
         uint64_t avail = metadata->resource->ImageDataSize;
         if (base == nullptr || addr < base || (uint64_t)(addr - base) >= avail) {
-            SPDLOG_WARN("{}: tile {} addr outside resource allocation (size={} line={} full={} height={}), skipping",
-                        fmt, tile, sizeBytes, widthBytes, fullBytes, height);
+            fprintf(stderr, "%s: tile %d addr outside resource allocation, skipping\n", fmt, tile);
             return 0;
         }
         avail -= (uint64_t)(addr - base);
         if (span > avail) {
             uint32_t clamped = avail >= widthBytes ? (uint32_t)(1 + (avail - widthBytes) / fullBytes) : 0;
-            SPDLOG_WARN("{}: tile {} stride span {} exceeds resource bytes {} (size={} line={} full={} height={} -> {}), clamping",
-                        fmt, tile, span, avail, sizeBytes, widthBytes, fullBytes, height, clamped);
+            fprintf(stderr, "%s: tile %d stride span exceeds resource bytes, clamping height %u -> %u\n", fmt,
+                    tile, height, clamped);
             height = clamped;
         }
     }
