@@ -745,7 +745,7 @@ static uint32_t ClampStridedTextureHeight(const char* fmt, int tile, const uint8
     if (height == 0 || widthBytes == 0) {
         return 0;
     }
-    if (fullBytes < widthBytes) {
+    if (fullBytes == 0) {
         fullBytes = widthBytes;
     }
     uint64_t span = (uint64_t)(height - 1) * fullBytes + widthBytes;
@@ -764,18 +764,17 @@ static uint32_t ClampStridedTextureHeight(const char* fmt, int tile, const uint8
             height = clamped;
         }
     } else if (span > sizeBytes) {
-        // Raw DRAM / replacement textures have no known allocation bound, and
-        // size_bytes is only the bytes loaded into TMEM. A strided span past
-        // it cannot be proven in-bounds (stale TMEM slot, ImageRectangle
-        // leaving a stale addr, or inconsistent tile geometry), and reading
-        // it is the title-screen IA16 SIGSEGV. Clamp to the loaded bytes so
-        // the decode stays inside what was actually loaded; the log line
-        // identifies the offending tile geometry on device.
-        uint32_t clamped = sizeBytes >= widthBytes ? (uint32_t)(1 + (sizeBytes - widthBytes) / fullBytes) : 0;
-        SPDLOG_ERROR("{}: tile {} unbounded stride span {} exceeds loaded bytes {} "
-                     "(widthBytes={} fullBytes={} replacement={}), clamping height {} -> {}",
-                     fmt, tile, span, sizeBytes, widthBytes, fullBytes, importReplacement, height, clamped);
-        height = clamped;
+        // Raw DRAM / replacement textures have no known allocation bound, and size_bytes is only what was loaded
+        // into TMEM: a LoadTile of a sub-rectangle legitimately strides over more bytes than it loads, so cutting
+        // the height to size_bytes squeezes valid textures (stretched, striped text in the file-select Copy and
+        // Erase menus). Only shrink the decode when the span is really unreadable (dangling pointer).
+        if (!IsTextureRangeReadable(addr, span)) {
+            uint32_t clamped = sizeBytes >= widthBytes ? (uint32_t)(1 + (sizeBytes - widthBytes) / fullBytes) : 0;
+            SPDLOG_ERROR("{}: tile {} stride span {} is not readable (loaded bytes {}, widthBytes={} fullBytes={} "
+                         "replacement={}), clamping height {} -> {}",
+                         fmt, tile, span, sizeBytes, widthBytes, fullBytes, importReplacement, height, clamped);
+            height = clamped;
+        }
     }
     return height;
 }
