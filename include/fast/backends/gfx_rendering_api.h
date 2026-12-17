@@ -47,6 +47,12 @@ class GfxRenderingAPI {
     virtual uint32_t GetLastUploadSizeBytes() {
         return 0;
     }
+    // Clears the value above so a caller can tell whether a texture decode uploaded anything at all.
+    virtual void ResetLastUploadSize() {}
+    // True when GetLastUploadSizeBytes() is reliable, so "0 after a decode" really means "nothing was uploaded".
+    virtual bool TracksUploadSize() const {
+        return false;
+    }
     virtual void SetSamplerParameters(int sampler, bool linear_filter, uint32_t cms, uint32_t cmt) = 0;
     virtual void SetDepthTestAndMask(bool depth_test, bool z_upd) = 0;
     virtual void SetZmodeDecal(bool decal) = 0;

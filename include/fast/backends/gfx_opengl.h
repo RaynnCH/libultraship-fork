@@ -75,6 +75,12 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     uint32_t GetLastUploadSizeBytes() override {
         return mLastUploadSizeBytes;
     }
+    void ResetLastUploadSize() override {
+        mLastUploadSizeBytes = 0;
+    }
+    bool TracksUploadSize() const override {
+        return true;
+    }
     void SetSamplerParameters(int sampler, bool linear_filter, uint32_t cms, uint32_t cmt) override;
     void SetDepthTestAndMask(bool depth_test, bool z_upd) override;
     void SetCurrentPrimDepth(float depth) override;

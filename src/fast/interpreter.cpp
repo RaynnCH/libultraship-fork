@@ -28,6 +28,11 @@ static_assert(gfx_address_for_range_check(UINT64_C(0xB400000000000000)) < 0x1000
 #ifndef _WIN32
 #include <dlfcn.h>
 #endif
+#if defined(__linux__) || defined(__ANDROID__)
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <any>
 #include <map>
@@ -653,6 +658,63 @@ static uint32_t GetEffectiveLineSize(uint32_t lineSizeBytes, uint32_t fullImageL
     return tileLineSizeBytes;
 }
 
+
+
+// True when the kernel can read one byte at p. A stale texture pointer (the data it pointed to was freed and
+// the address range reused, for example by a PROT_NONE reservation) makes the decode loops fault on their very
+// first read, which kills the whole process. write() to a pipe makes the kernel read the byte for us and report
+// EFAULT instead of delivering SIGSEGV.
+static bool ProbeReadableByte(const uint8_t* p) {
+#if defined(__linux__) || defined(__ANDROID__)
+    static int sPipe[2] = { -1, -1 };
+    static bool sInit = false;
+    if (!sInit) {
+        sInit = true;
+        if (pipe2(sPipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+            sPipe[0] = sPipe[1] = -1;
+        }
+    }
+    if (sPipe[1] < 0) {
+        return true; // cannot probe on this system: behave as before
+    }
+    const ssize_t written = write(sPipe[1], p, 1);
+    if (written == 1) {
+        uint8_t drain;
+        const ssize_t drained = read(sPipe[0], &drain, 1);
+        (void)drained;
+        return true;
+    }
+    return errno != EFAULT;
+#else
+    (void)p;
+    return true;
+#endif
+}
+
+// Probes the first byte, one byte per page and the last byte of [addr, addr + size).
+static bool IsTextureRangeReadable(const uint8_t* addr, uint64_t size) {
+    if (addr == nullptr) {
+        return false;
+    }
+    if (!ProbeReadableByte(addr)) {
+        return false;
+    }
+    if (size <= 1) {
+        return true;
+    }
+    constexpr uint64_t kPage = 4096;
+    constexpr uint64_t kMaxProbes = 1024;
+    uint64_t probes = 0;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t end = start + static_cast<uintptr_t>(size); // one past the last byte
+    uintptr_t next = (start | (kPage - 1)) + 1;
+    for (; next < end && probes < kMaxProbes; next += kPage, probes++) {
+        if (!ProbeReadableByte(reinterpret_cast<const uint8_t*>(next))) {
+            return false;
+        }
+    }
+    return ProbeReadableByte(reinterpret_cast<const uint8_t*>(end - 1));
+}
 
 // Bound a strided texture decode to the source allocation. height is derived
 // from line_size_bytes while reads stride by full_image_line_size_bytes, so
@@ -1498,21 +1560,57 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
 
     // Guard against zero-sized textures that would cause divide-by-zero
     // or GPU API errors in UploadTexture.
+    // TextureCacheLookup() has already created and selected a fresh texture for this key. Every path below must
+    // leave real data in it: a texture that is never uploaded is sampled uninitialized (garbage, or a GPU fault
+    // on Vulkan). Paths that cannot decode upload one clear pixel instead.
+    const auto uploadPlaceholder = [&]() {
+        static const uint8_t kClearPixel[4] = { 0, 0, 0, 0 };
+        mRapi->UploadTexture(kClearPixel, 1, 1);
+        TextureCacheRecordUpload(i);
+    };
+    const auto finishImport = [&]() {
+        if (mRapi->TracksUploadSize() && mRapi->GetLastUploadSizeBytes() == 0) {
+            uploadPlaceholder();
+        } else {
+            TextureCacheRecordUpload(i);
+        }
+    };
+
     if (mRdp->texture_tile[tile].line_size_bytes == 0 || mRdp->loaded_texture[tmemIdex].size_bytes == 0 ||
         origAddr == nullptr) {
+        uploadPlaceholder();
         return;
     }
 
+    // A dangling texture pointer would fault on the first read and take the whole process down. Skip the
+    // texture instead and say which one it was, so the owner of the stale pointer can be found.
+    if (!importReplacement && !IsTextureRangeReadable(origAddr, mRdp->loaded_texture[tmemIdex].size_bytes)) {
+        static int sUnreadableLogs = 0;
+        if (sUnreadableLogs < 40) {
+            sUnreadableLogs++;
+            SPDLOG_ERROR("ImportTexture: texture memory is not readable, drawing it clear. addr={} size={} fmt={} "
+                         "siz={} tile={} tmem={} flags=0x{:x} resource={} (log {}/40)",
+                         static_cast<const void*>(origAddr), mRdp->loaded_texture[tmemIdex].size_bytes, fmt, siz,
+                         tile, tmemIdex, texFlags,
+                         metadata->resource != nullptr ? metadata->resource->GetInitData()->Path : std::string("<none>"),
+                         sUnreadableLogs);
+        }
+        uploadPlaceholder();
+        return;
+    }
+
+    mRapi->ResetLastUploadSize();
+
     if ((texFlags & TEX_FLAG_LOAD_AS_IMG) != 0) {
         ImportTextureImg(tile, importReplacement);
-        TextureCacheRecordUpload(i);
+        finishImport();
         return;
     }
 
     // if load as raw is set then we load_raw();
     if ((texFlags & TEX_FLAG_LOAD_AS_RAW) != 0) {
         ImportTextureRaw(tile, importReplacement);
-        TextureCacheRecordUpload(i);
+        finishImport();
         return;
     }
 
@@ -1572,7 +1670,7 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
             break;
     }
 
-    TextureCacheRecordUpload(i);
+    finishImport();
 }
 
 void Interpreter::ImportTextureMask(int i, int tile) {
